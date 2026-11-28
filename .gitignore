@@ -1,5 +1,6 @@
 /.idea
 /target
+/testing/wire-stats
 *.db
 *.db-wal
 .DS_Store

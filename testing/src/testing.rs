@@ -6,6 +6,8 @@
 // https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#assert_is_empty
 #![allow(clippy::assert_is_empty)]
 
+use crate::wire::{Service, backend, wire_stats};
+
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
@@ -14,11 +16,19 @@ use uuid::Uuid;
 
 const TRACKER_PORT: u16 = 8080;
 const SERVER_PORT: u16 = 8090;
-const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+pub(crate) const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 #[allow(clippy::too_many_lines)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn integration() {
+    let _wire = wire_stats(
+        "integration",
+        &[
+            (Service::Server, SERVER_PORT),
+            (Service::Tracker, TRACKER_PORT),
+        ],
+    )
+    .await;
     conclave_common::init_tracing();
 
     let tempdir = TempDir::new("conclave_testing").unwrap();
@@ -34,7 +44,11 @@ async fn integration() {
 
     // Set up the tracker
     let keys = conclave_tracker::Keys::default();
-    let tracker = Arc::new(conclave_tracker::State::new(LOCALHOST, TRACKER_PORT, keys));
+    let tracker = Arc::new(conclave_tracker::State::new(
+        LOCALHOST,
+        backend(TRACKER_PORT),
+        keys,
+    ));
     let tracker_clone = tracker.clone();
     let tracker_process = tokio::spawn(async move {
         eprintln!("Tracker process starting");
@@ -47,7 +61,7 @@ async fn integration() {
         "Description".into(),
         LOCALHOST,
         Some("localhost".into()),
-        SERVER_PORT,
+        backend(SERVER_PORT),
         false,
         server_db,
     )
@@ -103,7 +117,7 @@ async fn integration() {
     assert_eq!(tracked_servers[0].name, "Conclave Server");
     assert_eq!(
         tracked_servers[0].url,
-        format!("conclave://localhost:{SERVER_PORT}")
+        format!("conclave://localhost:{}", backend(SERVER_PORT))
     );
 
     eprintln!("Server: querying for connected user(s)");
@@ -230,6 +244,8 @@ async fn direct_file_transfer() {
 
     const PORT: u16 = 8091;
 
+    let _wire = wire_stats("direct_file_transfer", &[(Service::Server, PORT)]).await;
+
     let tempdir = TempDir::new("conclave_dm_files").unwrap();
     let server_db = tempdir.path().join(format!("dm_{}.db", Uuid::new_v4()));
 
@@ -238,7 +254,7 @@ async fn direct_file_transfer() {
         "Description".into(),
         LOCALHOST,
         Some("localhost".into()),
-        PORT,
+        backend(PORT),
         false,
         server_db,
     )
@@ -394,6 +410,8 @@ async fn identity_key_required_to_join() {
 
     const PORT: u16 = 8092;
 
+    let _wire = wire_stats("identity_key_required_to_join", &[(Service::Server, PORT)]).await;
+
     let tempdir = TempDir::new("conclave_keyless").unwrap();
     let server_db = tempdir
         .path()
@@ -404,7 +422,7 @@ async fn identity_key_required_to_join() {
         "Description".into(),
         LOCALHOST,
         Some("localhost".into()),
-        PORT,
+        backend(PORT),
         false,
         server_db,
     )
@@ -502,6 +520,12 @@ async fn direct_messages_are_always_encrypted() {
 
     const PORT: u16 = 8093;
 
+    let _wire = wire_stats(
+        "direct_messages_are_always_encrypted",
+        &[(Service::Server, PORT)],
+    )
+    .await;
+
     let tempdir = TempDir::new("conclave_dm_text").unwrap();
     let server_db = tempdir.path().join(format!("dm_{}.db", Uuid::new_v4()));
 
@@ -510,7 +534,7 @@ async fn direct_messages_are_always_encrypted() {
         "Description".into(),
         LOCALHOST,
         Some("localhost".into()),
-        PORT,
+        backend(PORT),
         false,
         server_db,
     )
@@ -615,6 +639,12 @@ async fn direct_messages_are_always_encrypted() {
 async fn rooms_and_topics_name_the_groups_that_gate_them() {
     const PORT: u16 = 8094;
 
+    let _wire = wire_stats(
+        "rooms_and_topics_name_the_groups_that_gate_them",
+        &[(Service::Server, PORT)],
+    )
+    .await;
+
     let tempdir = TempDir::new("conclave_gating").unwrap();
     let server_db = tempdir.path().join(format!("gating_{}.db", Uuid::new_v4()));
 
@@ -623,7 +653,7 @@ async fn rooms_and_topics_name_the_groups_that_gate_them() {
         "Description".into(),
         LOCALHOST,
         Some("localhost".into()),
-        PORT,
+        backend(PORT),
         false,
         server_db,
     )
@@ -735,6 +765,12 @@ async fn a_poll_tallies_votes_without_recording_voters() {
 
     const PORT: u16 = 8095;
 
+    let _wire = wire_stats(
+        "a_poll_tallies_votes_without_recording_voters",
+        &[(Service::Server, PORT)],
+    )
+    .await;
+
     let tempdir = TempDir::new("conclave_poll").unwrap();
     let server_db = tempdir.path().join(format!("poll_{}.db", Uuid::new_v4()));
 
@@ -743,7 +779,7 @@ async fn a_poll_tallies_votes_without_recording_voters() {
         "Description".into(),
         LOCALHOST,
         Some("localhost".into()),
-        PORT,
+        backend(PORT),
         false,
         server_db,
     )
@@ -935,13 +971,19 @@ async fn a_poll_tallies_votes_without_recording_voters() {
     server_process.abort();
 }
 
-/// Reactions on both sides of the server: a forum post keeps its emoji, a chat
-/// message's are relayed to the room and counted by whoever was there. Both
+/// Reactions on both sides of the server: a forum post keeps its emoji, a chat's
+/// messages are relayed to the room and counted by whoever was there. Both
 /// name the people who reacted, and reacting again takes the reaction back.
 #[allow(clippy::too_many_lines)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reactions_tally_emoji_and_name_who_left_them() {
     const PORT: u16 = 8096;
+
+    let _wire = wire_stats(
+        "reactions_tally_emoji_and_name_who_left_them",
+        &[(Service::Server, PORT)],
+    )
+    .await;
 
     let tempdir = TempDir::new("conclave_reactions").unwrap();
     let server_db = tempdir
@@ -953,7 +995,7 @@ async fn reactions_tally_emoji_and_name_who_left_them() {
         "Description".into(),
         LOCALHOST,
         Some("localhost".into()),
-        PORT,
+        backend(PORT),
         false,
         server_db,
     )
@@ -1218,6 +1260,12 @@ async fn reactions_tally_emoji_and_name_who_left_them() {
 async fn a_shared_display_name_does_not_share_reactions() {
     const PORT: u16 = 8097;
 
+    let _wire = wire_stats(
+        "a_shared_display_name_does_not_share_reactions",
+        &[(Service::Server, PORT)],
+    )
+    .await;
+
     let tempdir = TempDir::new("conclave_samename").unwrap();
     let server_db = tempdir
         .path()
@@ -1228,7 +1276,7 @@ async fn a_shared_display_name_does_not_share_reactions() {
         "Description".into(),
         LOCALHOST,
         Some("localhost".into()),
-        PORT,
+        backend(PORT),
         false,
         server_db,
     )
@@ -1406,6 +1454,12 @@ async fn a_poll_counts_the_person_not_the_client() {
 
     const PORT: u16 = 8098;
 
+    let _wire = wire_stats(
+        "a_poll_counts_the_person_not_the_client",
+        &[(Service::Server, PORT)],
+    )
+    .await;
+
     let tempdir = TempDir::new("conclave_revote").unwrap();
     let server_db = tempdir.path().join(format!("revote_{}.db", Uuid::new_v4()));
 
@@ -1414,7 +1468,7 @@ async fn a_poll_counts_the_person_not_the_client() {
         "Description".into(),
         LOCALHOST,
         Some("localhost".into()),
-        PORT,
+        backend(PORT),
         false,
         server_db,
     )
@@ -1639,6 +1693,12 @@ async fn direct_message_reactions_stay_inside_the_encryption() {
 
     const PORT: u16 = 8099;
 
+    let _wire = wire_stats(
+        "direct_message_reactions_stay_inside_the_encryption",
+        &[(Service::Server, PORT)],
+    )
+    .await;
+
     let tempdir = TempDir::new("conclave_dm_react").unwrap();
     let server_db = tempdir
         .path()
@@ -1649,7 +1709,7 @@ async fn direct_message_reactions_stay_inside_the_encryption() {
         "Description".into(),
         LOCALHOST,
         Some("localhost".into()),
-        PORT,
+        backend(PORT),
         false,
         server_db,
     )
