@@ -243,6 +243,7 @@ pub struct AdminUser {
     pub readonly: bool,
 
     /// Account creation date
+    #[serde(with = "jiff::fmt::serde::timestamp::second::required")]
     pub created: Timestamp,
 
     /// Groups for which the account has membership

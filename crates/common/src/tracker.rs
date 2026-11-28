@@ -203,6 +203,7 @@ pub struct Advertise {
     pub max_users: u16,
 
     /// When the server started so the client may calculate uptime.
+    #[serde(with = "jiff::fmt::serde::timestamp::second::required")]
     pub started: Timestamp,
 
     /// URL of the server as advertised using the unencrypted port so the client can get

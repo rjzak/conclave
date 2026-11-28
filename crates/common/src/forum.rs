@@ -58,9 +58,11 @@ pub struct ForumThreadInfo {
     pub author_name: String,
 
     /// When the thread was created (UTC)
+    #[serde(with = "jiff::fmt::serde::timestamp::second::required")]
     pub created_at: Timestamp,
 
     /// When the most recent post in the thread was made (UTC)
+    #[serde(with = "jiff::fmt::serde::timestamp::second::required")]
     pub last_activity: Timestamp,
 
     /// Number of replies (posts excluding the opening post)
@@ -132,6 +134,7 @@ pub struct ForumPost {
     pub markdown: bool,
 
     /// When the post was made (UTC)
+    #[serde(with = "jiff::fmt::serde::timestamp::second::required")]
     pub created_at: Timestamp,
 
     /// The author's signature over the body, if they signed it

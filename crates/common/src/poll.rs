@@ -110,10 +110,13 @@ impl PollDuration {
         self.0 / (24 * 60 * 60)
     }
 
-    /// When a poll created at `from` would close.
+    /// When a poll created at `from` would close, in whole seconds: that is the
+    /// precision it crosses the wire with, so the server's stored copy and every
+    /// client's agree exactly.
     #[must_use]
     pub fn closes_after(self, from: Timestamp) -> Timestamp {
-        from + SignedDuration::from_secs(i64::from(self.0))
+        let whole = Timestamp::from_second(from.as_second()).unwrap_or(from);
+        whole + SignedDuration::from_secs(i64::from(self.0))
     }
 }
 
@@ -229,6 +232,7 @@ pub struct Poll {
     pub multiple_choice: bool,
 
     /// When voting closes (UTC)
+    #[serde(with = "jiff::fmt::serde::timestamp::second::required")]
     pub closes_at: Timestamp,
 
     /// Whether the creator let everyone see the tally before the close date
@@ -355,15 +359,5 @@ mod tests {
         assert_eq!(withheld.total_votes(), None);
         assert!(!withheld.can_vote(Timestamp::now()));
         assert!(withheld.is_open(Timestamp::now()));
-    }
-
-    /// Timestamps cross the wire as UTC, whatever zone either end is in.
-    #[test]
-    fn timestamps_serialize_as_utc() {
-        let ts: Timestamp = "2024-03-05T01:07:08-05:00".parse().unwrap();
-        let bytes = postcard::to_allocvec(&ts).unwrap();
-        let text: String = postcard::from_bytes(&bytes).unwrap();
-        assert_eq!(text, "2024-03-05T06:07:08Z");
-        assert_eq!(postcard::from_bytes::<Timestamp>(&bytes).unwrap(), ts);
     }
 }

@@ -201,6 +201,7 @@ pub enum ChatEvent {
         /// Message text
         message: String,
         /// When the server received the message (UTC)
+        #[serde(with = "jiff::fmt::serde::timestamp::second::required")]
         at: Timestamp,
     },
 
@@ -285,9 +286,11 @@ pub struct ConnectedUser {
     pub admin: bool,
 
     /// Time since the user connected
+    #[serde(with = "crate::serde::duration_secs")]
     pub connected_since: SignedDuration,
 
     /// Time since the user was last active (sent anything but a keep-alive).
+    #[serde(with = "crate::serde::duration_secs")]
     pub idle: SignedDuration,
 
     /// Name colour, mixed from the user's groups' colours (`None` if the user
