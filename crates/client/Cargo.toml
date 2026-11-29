@@ -54,6 +54,19 @@ windows-registry = { workspace = true }
 [build-dependencies]
 winresource = { workspace = true, features = ["toml"] }
 
+[package.metadata.deb]
+assets = [
+    ["target/release/conclave-client", "usr/bin/conclave-client", "755"],
+    ["linux/conclave-client.desktop", "usr/share/applications/conclave-client.desktop", "644"],
+    ["client.png", "usr/share/icons/gnome/48x48/apps/conclave-client.png", "644"],
+    ["README.md", "usr/share/doc/conclave-client/README", "644"],
+]
+copyright = "2026, Conclave Developers"
+depends = "$auto"
+extended-description = ""
+priority = "optional"
+section = "network"
+
 [package.metadata.winresource]
 OriginalFilename = "CONCLAVE-CLIENT.EXE"
 LegalCopyright = "Copyright © 2026, Conclave Developers"

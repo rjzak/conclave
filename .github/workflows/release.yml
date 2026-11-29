@@ -50,6 +50,7 @@ jobs:
           tool: cargo-audit,cargo-auditable,cargo-deb
       - name: Build w/ GUI
         run: |
+          cargo auditable deb -p conclave-client
           cargo auditable build --workspace --release --features=gui
           mv target/release/conclave-tracker target/release/conclave-tracker-gui-linux-${{ matrix.platform.target }}
           mv target/release/conclave-server target/release/conclave-server-gui-linux-${{ matrix.platform.target }}
@@ -95,12 +96,20 @@ jobs:
           path: target/${{ matrix.platform.target }}-unknown-linux-musl/release/conclave-server-linux-${{ matrix.platform.target }}
           if-no-files-found: error
           retention-days: 5
-      - name: Upload debs
+      - name: Upload service debs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: conclave-server-debian-${{ matrix.platform.target }}
           path: |
             target/${{ matrix.platform.target }}-unknown-linux-musl/debian/*.deb
+          if-no-files-found: error
+          retention-days: 5
+      - name: Upload client deb
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conclave-client-debian-${{ matrix.platform.target }}
+          path: |
+            target/debian/*.deb
           if-no-files-found: error
           retention-days: 5
 
