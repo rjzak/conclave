@@ -125,7 +125,7 @@ fn banner_editor(ui: &mut egui::Ui, conn: &ConclaveConnection, key: &str) {
     ui.horizontal(|ui| {
         if let Some(bytes) = &current {
             if let Some(texture) = banner_texture(ui, bytes) {
-                let size = texture.size_vec2();
+                let size = texture.resolution_vec2();
                 let scale = (384.0_f32 / size.x).min(1.0);
                 ui.add(egui::Image::new(&texture).fit_to_exact_size(size * scale));
             }
