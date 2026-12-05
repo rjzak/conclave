@@ -30,10 +30,14 @@ fn version() -> String {
     };
 
     // Tracked changes only
-    let dirty = std::process::Command::new("git")
-        .args(["diff", "--quiet", "HEAD", "--"])
-        .status()
-        .is_ok_and(|status| !status.success());
+    let git_dirty_cmd = std::process::Command::new("git")
+        .args(["describe", "--dirty"])
+        .output()
+        .ok();
+    let git_dirty = git_dirty_cmd
+        .as_ref()
+        .and_then(|output| std::str::from_utf8(&output.stdout).ok().map(str::trim));
+    let dirty = git_dirty.map(|d| d.contains("dirty")).unwrap_or(false);
 
     if dirty {
         format!("{package}+{hash}.dirty")
