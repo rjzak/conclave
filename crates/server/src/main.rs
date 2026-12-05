@@ -130,7 +130,9 @@ async fn common_main(args: Args) -> Result<State> {
         state
     };
 
-    Ok(state.with_share_directory(config.share))
+    Ok(state
+        .with_share_directory(config.share)
+        .with_blocked_ips(config.blocked))
 }
 
 #[cfg(not(feature = "gui"))]

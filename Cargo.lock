@@ -890,6 +890,7 @@ dependencies = [
  "futures",
  "hex",
  "image",
+ "ip_network",
  "jiff",
  "mdns-sd",
  "semver",
@@ -2132,6 +2133,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
 dependencies = [
  "hybrid-array",
+]
+
+[[package]]
+name = "ip_network"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa2f047c0a98b2f299aa5d6d7088443570faae494e9ae1305e48be000c9e0eb1"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

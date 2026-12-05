@@ -50,11 +50,12 @@ use async_sqlite::rusqlite::fallible_iterator::FallibleIterator;
 use async_sqlite::rusqlite::{Batch, Connection, OptionalExtension, params};
 use async_sqlite::{Client, ClientBuilder, JournalMode};
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use ip_network::IpNetwork;
 use jiff::{SignedDuration, Timestamp};
-
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use semver::Version;
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, RwLock};
 use tracing::{error, info, trace, warn};
@@ -112,6 +113,11 @@ pub struct ServerConfig {
     /// Directory to share with clients (enables file sharing)
     #[serde(default)]
     pub share: Option<PathBuf>,
+
+    /// IP addresses or networks to refuse, in CIDR notation. Example: `127.0.0.1/32`.
+    /// See: <https://en.wikipedia.org/wiki/Classless_Inter-Domain_Routing>
+    #[serde(default)]
+    pub blocked: Vec<IpNetwork>,
 }
 
 const fn default_ip() -> IpAddr {
@@ -130,6 +136,7 @@ impl Default for ServerConfig {
             domain: None,
             mdns: false,
             share: None,
+            blocked: Vec::new(),
         }
     }
 }
@@ -373,6 +380,9 @@ pub struct State {
     /// Maximum number of concurrent connections.
     max_connections: Arc<AtomicU16>,
 
+    /// Blocked IP addresses or networks
+    blocked_ips: Arc<RwLock<Vec<IpNetwork>>>,
+
     /// Show the log window
     #[cfg(feature = "gui")]
     log: bool,
@@ -515,6 +525,7 @@ impl State {
                 public_key,
                 private_key,
                 sqlite,
+                blocked_ips: Arc::new(RwLock::new(Vec::new())),
                 trackers: Arc::new(RwLock::new(Vec::new())),
                 advertising: Arc::new(RwLock::new(HashSet::new())),
                 tracker_update: Arc::new(tokio::sync::watch::channel(0u64).0),
@@ -710,6 +721,7 @@ impl State {
             public_key,
             private_key,
             sqlite,
+            blocked_ips: Arc::new(RwLock::new(Vec::new())),
             trackers: Arc::new(RwLock::new(trackers)),
             advertising: Arc::new(RwLock::new(HashSet::new())),
             tracker_update: Arc::new(tokio::sync::watch::channel(0u64).0),
@@ -743,6 +755,17 @@ impl State {
             #[cfg(feature = "gui")]
             password_error: None,
         })
+    }
+
+    /// Set the IP addresses and networks whose connections are refused (builder-style).
+    /// Call before the state is cloned/served.
+    #[must_use]
+    pub fn with_blocked_ips(mut self, blocked: Vec<IpNetwork>) -> Self {
+        if !blocked.is_empty() {
+            info!("Blocking {} IP address(es) or network(s)", blocked.len());
+        }
+        self.blocked_ips = Arc::new(RwLock::new(blocked));
+        self
     }
 
     /// Set the shared file directory (builder-style). The path is canonicalized;
@@ -1945,6 +1968,23 @@ impl State {
             while self_clone.serving.load(Ordering::Relaxed) {
                 match listener.accept().await {
                     Ok((mut socket, client)) => {
+                        let client_ip = client.ip().to_canonical();
+                        let blocked = self_clone
+                            .blocked_ips
+                            .read()
+                            .await
+                            .iter()
+                            .any(|network| network.contains(client_ip));
+                        if blocked {
+                            error!("Connection attempt from blocked IP {}", client.ip());
+                            if socket.shutdown().await.is_err() {
+                                warn!(
+                                    "Error trying to shutdown the connection from the blocked IP"
+                                );
+                            }
+                            continue;
+                        }
+
                         let message = match unencrypted::ClientToServer::receive(&mut socket).await
                         {
                             Ok(message) => message,
@@ -5704,6 +5744,76 @@ mod tests {
             as_admin(&first).await.is_err(),
             "the old password still authenticates"
         );
+    }
+
+    /// The blocked list applies to a server started from an existing database, not only a new one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocked_ips_are_refused_after_restart() {
+        use conclave_common::server::unencrypted::{ClientToServer, ServerToClient};
+
+        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        // Two free ports: aborting `serve` leaves its spawned accept loop holding the first.
+        let free_port = || {
+            std::net::TcpListener::bind((localhost, 0))
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        let (allowed_port, blocked_port) = (free_port(), free_port());
+
+        let tempdir = tempdir::TempDir::new("conclave_testing").unwrap();
+        let server_db = tempdir
+            .path()
+            .join(format!("testing_server_{}.db", uuid::Uuid::new_v4()));
+        drop(
+            crate::State::new(
+                "Testing Server".into(),
+                "Description".into(),
+                localhost,
+                None,
+                allowed_port,
+                false,
+                &server_db,
+            )
+            .unwrap(),
+        );
+
+        let version_reply = |port: u16| async move {
+            let mut stream = TcpStream::connect((localhost, port)).await.unwrap();
+            ClientToServer::VersionRequest
+                .send(&mut stream)
+                .await
+                .ok()?;
+            match ServerToClient::receive(&mut stream).await.ok()? {
+                ServerToClient::Version(version) => Some(version),
+                ServerToClient::PublicKey(_) => None,
+            }
+        };
+
+        // A list that doesn't cover the client lets it in...
+        let state = crate::State::load(localhost, allowed_port, false, &server_db)
+            .unwrap()
+            .with_blocked_ips(vec!["10.0.0.0/8".parse().unwrap()]);
+        let server = tokio::spawn(async move { state.serve().await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            version_reply(allowed_port).await.is_some(),
+            "unblocked client refused"
+        );
+        server.abort();
+
+        // ...and one that does turns it away before it gets an answer.
+        let state = crate::State::load(localhost, blocked_port, false, &server_db)
+            .unwrap()
+            .with_blocked_ips(vec!["127.0.0.0/8".parse().unwrap()]);
+        let server = tokio::spawn(async move { state.serve().await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            version_reply(blocked_port).await.is_none(),
+            "blocked client answered"
+        );
+        server.abort();
     }
 
     #[test]

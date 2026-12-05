@@ -30,6 +30,7 @@ eframe = { workspace = true, features = ["accesskit", "default_fonts", "system_f
 futures = { workspace = true, features = ["executor"] }
 hex = { workspace = true, features = ["alloc", "std"] }
 image = { workspace = true, features = ["png"], optional = true }
+ip_network = { workspace = true, features = ["serde"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 mdns-sd = { workspace = true }
 semver = { workspace = true }
