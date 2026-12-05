@@ -5583,7 +5583,8 @@ mod tests {
         let version = env!("CARGO_PKG_VERSION").parse().unwrap();
         let keys = conclave_tracker::Keys::default();
         let tracker_key = keys.public_key().clone();
-        let state = conclave_tracker::State::new(IpAddr::V4(Ipv4Addr::LOCALHOST), PORT, keys);
+        let state =
+            conclave_tracker::State::new(IpAddr::V4(Ipv4Addr::LOCALHOST), PORT, keys, Vec::new());
         let (_server_signing, server_verifying) = random_keypair();
 
         let state_clone = state.clone();

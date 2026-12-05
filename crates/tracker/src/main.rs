@@ -41,9 +41,17 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         .map_err(|e| panic!("Unable to read {}: {e}", args.config.display()))
         .unwrap();
 
-    let tracker = conclave_tracker::State::new(config.ip, config.port, config.keys);
+    let blocked_count = config.blocked.len();
+    let tracker = conclave_tracker::State::new(config.ip, config.port, config.keys, config.blocked);
     if !args.gen_config {
-        println!("Listening on {}:{}", config.ip, config.port);
+        if blocked_count > 0 {
+            println!(
+                "Listening on {}:{}, blocking {blocked_count}.",
+                config.ip, config.port
+            );
+        } else {
+            println!("Listening on {}:{}", config.ip, config.port);
+        }
         tracker.serve().await?;
     }
     Ok(std::process::ExitCode::SUCCESS)
@@ -67,8 +75,16 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
-    let tracker = conclave_tracker::State::new(config.ip, config.port, config.keys);
-    println!("Listening on {}:{}", config.ip, config.port);
+    let blocked_count = config.blocked.len();
+    let tracker = conclave_tracker::State::new(config.ip, config.port, config.keys, config.blocked);
+    if blocked_count > 0 {
+        println!(
+            "Listening on {}:{}, blocking {blocked_count}.",
+            config.ip, config.port
+        );
+    } else {
+        println!("Listening on {}:{}", config.ip, config.port);
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

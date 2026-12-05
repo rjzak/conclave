@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 use conclave_common::TRACKER_DEFAULT_PORT;
+pub use conclave_common::VERSION;
 use conclave_common::pqc::{Generate, Keypair, MlDsaPrivateKey, MlDsaPublicKey};
 use conclave_common::tracker::{Advertise, SignedServerList, TrackerProtocol};
 
@@ -22,12 +23,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use anyhow::{Result, bail};
 use dashmap::DashMap;
+use ip_network::IpNetwork;
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
-
-/// The version of Conclave
-pub use conclave_common::VERSION;
+use tracing::{error, warn};
 
 const DEFAULT_TRACKER_FILE: &str = "tracker.toml";
 
@@ -64,6 +65,11 @@ pub struct TrackerConfig {
 
     /// If the keys were just generated so the config needs to be saved
     needs_saving: bool,
+
+    /// IP addresses or networks to refuse, in CIDR notation. Example: `127.0.0.1/32`.
+    /// See: <https://en.wikipedia.org/wiki/Classless_Inter-Domain_Routing>
+    #[serde(default)]
+    pub blocked: Vec<IpNetwork>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -76,6 +82,11 @@ struct TrackerConfigSerde {
 
     #[serde(default)]
     pub keys: Option<Keys>,
+
+    /// IP addresses or networks to refuse, in CIDR notation. Example: `127.0.0.1/32`.
+    /// See: <https://en.wikipedia.org/wiki/Classless_Inter-Domain_Routing>
+    #[serde(default)]
+    pub blocked: Vec<IpNetwork>,
 }
 
 impl From<TrackerConfigSerde> for TrackerConfig {
@@ -91,6 +102,7 @@ impl From<TrackerConfigSerde> for TrackerConfig {
             port: config.port,
             keys,
             needs_saving,
+            blocked: config.blocked,
         }
     }
 }
@@ -101,6 +113,7 @@ impl From<TrackerConfig> for TrackerConfigSerde {
             ip: config.ip,
             port: config.port,
             keys: Some(config.keys),
+            blocked: config.blocked,
         }
     }
 }
@@ -215,6 +228,7 @@ impl Default for TrackerConfig {
             port: default_port(),
             keys: Keys::default(),
             needs_saving: true,
+            blocked: Vec::new(),
         }
     }
 }
@@ -285,6 +299,9 @@ pub struct State {
 
     /// ML-DSA 87 keypair
     keys: Arc<Keys>,
+
+    /// Blocked IPs
+    blocked: Vec<IpNetwork>,
 }
 
 impl Clone for State {
@@ -298,20 +315,21 @@ impl Clone for State {
             queries: self.queries.clone(),
             serving: self.serving.clone(),
             keys: self.keys.clone(),
+            blocked: self.blocked.clone(),
         }
     }
 }
 
 impl From<TrackerConfig> for State {
     fn from(config: TrackerConfig) -> Self {
-        Self::new(config.ip, config.port, config.keys)
+        Self::new(config.ip, config.port, config.keys, config.blocked)
     }
 }
 
 impl State {
     /// Create a new Tracker object
     #[must_use]
-    pub fn new(ip: IpAddr, port: u16, keys: Keys) -> Self {
+    pub fn new(ip: IpAddr, port: u16, keys: Keys, blocked: Vec<IpNetwork>) -> Self {
         let (changes, _) = watch::channel(0u64);
         Self {
             servers: Arc::new(DashMap::new()),
@@ -322,6 +340,7 @@ impl State {
             queries: Arc::new(AtomicU32::new(0)),
             serving: Arc::new(AtomicBool::new(false)),
             keys: Arc::new(keys),
+            blocked,
         }
     }
 
@@ -336,10 +355,23 @@ impl State {
         self.serving.store(true, Ordering::Relaxed);
 
         while self.serving() {
-            let (socket, client) = listener.accept().await.inspect_err(|e| {
-                tracing::error!("Error accepting connection: {e}");
+            let (mut socket, client) = listener.accept().await.inspect_err(|e| {
+                error!("Error accepting connection: {e}");
                 self.serving.store(false, Ordering::Relaxed);
             })?;
+
+            let client_ip = client.ip().to_canonical();
+            let blocked = self
+                .blocked
+                .iter()
+                .any(|network| network.contains(client_ip));
+            if blocked {
+                error!("Connection attempt from blocked IP {}", client.ip());
+                if socket.shutdown().await.is_err() {
+                    warn!("Error trying to shutdown the connection from the blocked IP");
+                }
+                continue;
+            }
 
             // Every connection is persistent and handled on its own task so that
             // subscribers can be pushed updates and advertisers can be dropped
@@ -586,6 +618,7 @@ mod tests {
                 public_key: Keys::default().public_key,
             },
             needs_saving: true,
+            blocked: Vec::new(),
         };
         config.save(&path).unwrap();
 
@@ -602,6 +635,7 @@ mod tests {
             ip: "127.0.0.1".parse().unwrap(),
             port: 8888,
             keys: None,
+            blocked: Vec::new(),
         };
 
         // Converted into a config which needs keys

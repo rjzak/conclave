@@ -934,7 +934,7 @@ dependencies = [
  "dashmap",
  "eframe",
  "image",
- "semver",
+ "ip_network",
  "serde",
  "serde_json",
  "tempdir",

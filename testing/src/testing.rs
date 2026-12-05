@@ -48,6 +48,7 @@ async fn integration() {
         LOCALHOST,
         backend(TRACKER_PORT),
         keys,
+        Vec::new(),
     ));
     let tracker_clone = tracker.clone();
     let tracker_process = tokio::spawn(async move {
