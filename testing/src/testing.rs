@@ -1856,3 +1856,127 @@ async fn direct_message_reactions_stay_inside_the_encryption() {
 
     server_process.abort();
 }
+
+/// An administrator's broadcast reaches every connected user, the administrator
+/// included, with its text and timestamp intact; a user who isn't an
+/// administrator can't send one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_admin_broadcast_reaches_everyone() {
+    const PORT: u16 = 8100;
+
+    let _wire = wire_stats(
+        "an_admin_broadcast_reaches_everyone",
+        &[(Service::Server, PORT)],
+    )
+    .await;
+
+    let tempdir = TempDir::new("conclave_broadcast").unwrap();
+    let server_db = tempdir
+        .path()
+        .join(format!("broadcast_{}.db", Uuid::new_v4()));
+
+    let (server, password) = conclave_server::State::new(
+        "Broadcast Server".into(),
+        "Description".into(),
+        LOCALHOST,
+        Some("localhost".into()),
+        backend(PORT),
+        false,
+        server_db,
+    )
+    .unwrap();
+    let server = Arc::new(server);
+    let server_clone = server.clone();
+    let server_process = tokio::spawn(async move { server_clone.serve().await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let connect = async |name: &str, auth: Option<conclave_common::server::UserAuthentication>| {
+        conclave_client::Client::new(
+            tempdir
+                .path()
+                .join(format!("{name}_{}.toml", Uuid::new_v4())),
+        )
+        .unwrap()
+        .connect(
+            LOCALHOST.to_string().as_str(),
+            PORT,
+            true,
+            name.to_string(),
+            auth,
+            None,
+            None,
+            String::new(),
+            std::collections::BTreeMap::new(),
+        )
+        .await
+        .unwrap()
+    };
+
+    let admin = connect(
+        "admin",
+        Some(("admin".to_string(), password.to_string()).into()),
+    )
+    .await;
+    let guest = connect("guest", None).await;
+    eventually("the admin flag", || admin.is_admin().then_some(())).await;
+    assert!(!guest.is_admin());
+
+    // A non-admin is refused and nobody hears anything.
+    guest
+        .admin_send_broadcast("Not from an admin".into())
+        .await
+        .unwrap();
+    eventually("the refusal", || guest.admin_error()).await;
+    assert!(admin.pending_broadcast().is_none());
+    assert!(guest.pending_broadcast().is_none());
+
+    // The admin's message reaches both, leading/trailing space trimmed.
+    let unix_now = || {
+        i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap()
+    };
+    let before = unix_now();
+    admin
+        .admin_send_broadcast("  The server restarts in 10 minutes.\n".into())
+        .await
+        .unwrap();
+    for conn in [&guest, &admin] {
+        let (broadcast, waiting) = eventually("the broadcast", || conn.pending_broadcast()).await;
+        assert_eq!(broadcast.message, "The server restarts in 10 minutes.");
+        assert_eq!(waiting, 1);
+        // Whole seconds on the wire.
+        assert!(broadcast.sent.as_second() >= before);
+        assert!(broadcast.sent.as_second() <= unix_now());
+        assert!(
+            !broadcast.console,
+            "an admin's broadcast marked as the console's"
+        );
+    }
+
+    // Dismissing one leaves nothing waiting.
+    guest.dismiss_broadcast();
+    assert!(guest.pending_broadcast().is_none());
+
+    // One sent from the server app itself is marked as the console's.
+    server
+        .send_broadcast("From the console".into(), jiff::Timestamp::now(), true)
+        .await
+        .unwrap();
+    let (broadcast, _) = eventually("the console broadcast", || {
+        guest.pending_broadcast().filter(|(b, _)| b.console)
+    })
+    .await;
+    assert_eq!(broadcast.message, "From the console");
+    guest.dismiss_broadcast();
+
+    // Blank messages are refused.
+    admin.admin_send_broadcast("   ".into()).await.unwrap();
+    eventually("the blank refusal", || admin.admin_error()).await;
+
+    server_process.abort();
+}

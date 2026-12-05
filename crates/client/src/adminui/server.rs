@@ -3,6 +3,7 @@
 //! Server settings tab: edit the server's name and description.
 
 use crate::conn::ConclaveConnection;
+use conclave_common::admin::server::MAX_BROADCAST_LEN;
 
 use eframe::egui;
 
@@ -45,6 +46,9 @@ pub fn ui(ui: &mut egui::Ui, conn: &ConclaveConnection, key: &str) {
             let _ = conn.admin_set_server_description(description).await;
         });
     }
+
+    // ── Broadcast ─────────────────────────────────────────────────────────
+    broadcast_editor(ui, conn, key);
 
     // ── Access ────────────────────────────────────────────────────────────
     // Applies immediately; the server pushes updated info to every client.
@@ -99,6 +103,54 @@ pub fn ui(ui: &mut egui::Ui, conn: &ConclaveConnection, key: &str) {
         d.insert_temp(name_id, server_name);
         d.insert_temp(desc_id, server_desc);
     });
+}
+
+/// The broadcast section: write a message and send it to everyone connected,
+/// who each see it as a pop-up. Lives in the admin window, so only
+/// administrators ever see it.
+#[inline]
+fn broadcast_editor(ui: &mut egui::Ui, conn: &ConclaveConnection, key: &str) {
+    ui.separator();
+    ui.label(egui::RichText::new("Broadcast").strong());
+    ui.label(
+        egui::RichText::new("Shown as a pop-up to every user connected right now.")
+            .weak()
+            .small(),
+    );
+
+    let message_id = egui::Id::unique(format!("admin_broadcast:{key}"));
+    let mut message: String = ui.data(|d| d.get_temp(message_id).unwrap_or_default());
+
+    ui.add(
+        egui::TextEdit::multiline(&mut message)
+            .desired_rows(3)
+            .desired_width(f32::INFINITY)
+            .char_limit(MAX_BROADCAST_LEN)
+            .hint_text("e.g. The server restarts in 10 minutes"),
+    );
+
+    let trimmed = message.trim().to_string();
+    let sendable = !trimmed.is_empty() && trimmed.len() <= MAX_BROADCAST_LEN;
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(sendable, egui::Button::new("Send to everyone"))
+            .clicked()
+        {
+            let conn = conn.clone();
+            let text = trimmed.clone();
+            tokio::spawn(async move {
+                let _ = conn.admin_send_broadcast(text).await;
+            });
+            message.clear();
+        }
+        ui.label(
+            egui::RichText::new(format!("{} / {MAX_BROADCAST_LEN}", message.len()))
+                .weak()
+                .small(),
+        );
+    });
+
+    ui.data_mut(|d| d.insert_temp(message_id, message));
 }
 
 /// The banner section: paste, choose, or remove the server's banner image,

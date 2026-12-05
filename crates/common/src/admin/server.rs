@@ -6,6 +6,9 @@ use jiff::Timestamp;
 
 use serde::{Deserialize, Serialize};
 
+/// Longest broadcast message the server relays, in bytes.
+pub const MAX_BROADCAST_LEN: usize = 2000;
+
 /// Client to Server administrative messages
 #[derive(Debug, Deserialize, Serialize)]
 #[non_exhaustive]
@@ -141,6 +144,17 @@ pub enum ServerAdminMessagesEncrypted {
         path: String,
         /// The new access-control list
         acl: DirAcl,
+    },
+
+    /// Message to be sent from an administrator to all connected users. Probably something
+    /// important, such as notification that the server is going down.
+    SendBroadcast {
+        /// Message contents, at most [`MAX_BROADCAST_LEN`] bytes
+        topic: String,
+
+        /// Time sent by the administrator, as whole seconds since the Unix epoch on the wire
+        #[serde(with = "jiff::fmt::serde::timestamp::second::required")]
+        timestamp: Timestamp,
     },
 }
 

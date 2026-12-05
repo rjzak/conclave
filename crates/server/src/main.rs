@@ -171,6 +171,9 @@ fn main() -> eframe::Result {
         .block_on(common_main(args))
         .expect("Failed to load server state from provided arguments or database file.");
 
+    // Let the GUI thread `tokio::spawn` work (such as sending a broadcast) onto the runtime.
+    let _runtime = rt.enter();
+
     let state_copy = state.clone();
     rt.spawn(async move {
         if let Err(e) = state_copy.serve().await {

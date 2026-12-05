@@ -14,6 +14,7 @@ conclave-client = { workspace = true }
 conclave-common = { workspace = true }
 conclave-server = { workspace = true }
 conclave-tracker = { workspace = true }
+jiff = { workspace = true, features = ["std"] }
 postcard = { workspace = true, features = ["use-std"] }
 semver = { workspace = true, features = ["std"] }
 serde = { workspace = true, features = ["derive", "std"] }

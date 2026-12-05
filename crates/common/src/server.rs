@@ -877,6 +877,20 @@ pub enum ClientMessagesEncrypted {
 
     /// Container for administrative responses.
     AdministrativeResponse(ClientAdminMessagesEncrypted),
+
+    /// A message an administrator sent to everyone on the server, such as a warning that it is
+    /// going down. Shown to the user as a pop-up.
+    Broadcast {
+        /// Message contents
+        message: String,
+
+        /// When the administrator sent it, as whole seconds since the Unix epoch on the wire
+        #[serde(with = "jiff::fmt::serde::timestamp::second::required")]
+        timestamp: Timestamp,
+
+        /// If the broadcast was sent from the console rather than a logged-in admin
+        console: bool,
+    },
 }
 
 impl ClientMessagesEncrypted {

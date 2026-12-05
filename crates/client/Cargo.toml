@@ -26,7 +26,7 @@ egui = { workspace = true, features = ["default_fonts"] }
 epaint = { workspace = true, features = ["color_fonts"] }
 hex = { workspace = true, features = ["alloc"] }
 image = { workspace = true, features = ["jpeg", "png"] }
-jiff = { workspace = true, features = ["serde", "std"] }
+jiff = { workspace = true, features = ["serde", "std", "tzdb-bundle-platform", "tz-system", "tzdb-zoneinfo"] }
 mdns-sd = { workspace = true }
 rfd = { workspace = true, features = ["xdg-portal", "wayland"] }
 semver = { workspace = true }

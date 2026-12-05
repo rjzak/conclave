@@ -13,7 +13,7 @@ mod sqltime;
 use crate::sqltime::DbTimestamp;
 use conclave_common::admin::server::{
     AdminForumTopic, AdminUser, Chatroom, ClientAdminMessagesEncrypted, CreateGroup, Group,
-    ServerAdminMessagesEncrypted, is_reserved_red,
+    MAX_BROADCAST_LEN, ServerAdminMessagesEncrypted, is_reserved_red,
 };
 use conclave_common::forum::{
     ForumPost, ForumSignature, ForumThreadInfo, ForumTopic, NewForumPost, NewForumThread,
@@ -408,6 +408,15 @@ pub struct State {
     /// attempt. `None` when the last attempt succeeded or none has been made.
     #[cfg(feature = "gui")]
     password_error: Option<String>,
+
+    /// Show the broadcast window
+    #[cfg(feature = "gui")]
+    show_broadcast: bool,
+
+    /// Set when the broadcast window has been closed (or its message sent), so
+    /// the next Admin ▸ Broadcast opens it again.
+    #[cfg(feature = "gui")]
+    broadcast_closed: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for State {
@@ -558,6 +567,10 @@ impl State {
                 password_acknowledged: Arc::new(AtomicBool::new(false)),
                 #[cfg(feature = "gui")]
                 password_error: None,
+                #[cfg(feature = "gui")]
+                show_broadcast: false,
+                #[cfg(feature = "gui")]
+                broadcast_closed: Arc::new(AtomicBool::new(false)),
             },
             new_admin_password,
         ))
@@ -754,6 +767,10 @@ impl State {
             password_acknowledged: Arc::new(AtomicBool::new(true)),
             #[cfg(feature = "gui")]
             password_error: None,
+            #[cfg(feature = "gui")]
+            show_broadcast: false,
+            #[cfg(feature = "gui")]
+            broadcast_closed: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -2948,6 +2965,11 @@ impl State {
             ServerAdminMessagesEncrypted::SetFileAcl { path, acl } => {
                 self.set_file_acl(&path, &acl).map(|()| ok)
             }
+            // From a logged-in admin, never the console: the client can't claim otherwise.
+            ServerAdminMessagesEncrypted::SendBroadcast { topic, timestamp } => self
+                .send_broadcast(topic, timestamp, false)
+                .await
+                .map(|()| ok),
             // Unreachable: the caller only dispatches admin variants here.
             _ => return,
         };
@@ -3013,6 +3035,36 @@ impl State {
             self.connected_users().await,
         ))
         .await;
+    }
+
+    /// (Admin) Send a message to every connected user, the sender included, which
+    /// their clients show as a pop-up. The administrator's timestamp is relayed as is.
+    /// `console` marks a message sent from the server app itself rather than by a
+    /// logged-in admin; only the server decides it, never a client's request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the message is blank or longer than [`MAX_BROADCAST_LEN`] bytes.
+    pub async fn send_broadcast(
+        &self,
+        message: String,
+        timestamp: Timestamp,
+        console: bool,
+    ) -> Result<()> {
+        let message = message.trim();
+        ensure!(!message.is_empty(), "Broadcast message is empty");
+        ensure!(
+            message.len() <= MAX_BROADCAST_LEN,
+            "Broadcast message is longer than {MAX_BROADCAST_LEN} bytes"
+        );
+        info!("Broadcasting an administrator's message to all users");
+        self.broadcast(&ClientMessagesEncrypted::Broadcast {
+            message: message.to_string(),
+            timestamp,
+            console,
+        })
+        .await;
+        Ok(())
     }
 
     /// Push the current server information to every connected client so their
@@ -5155,6 +5207,9 @@ impl State {
                             self.regenerate_admin_password_for_gui();
                         }
                     });
+                    if ui.button("Broadcast…").clicked() {
+                        self.show_broadcast = true;
+                    }
                 });
             });
         });
@@ -5212,6 +5267,94 @@ impl State {
         );
     }
 
+    /// A window to write a message and send it to every connected user, who each
+    /// see it as a pop-up. Sending closes it.
+    fn broadcast_window(&self, ui: &mut eframe::egui::Ui) {
+        if !self.show_broadcast {
+            return;
+        }
+
+        let closed = self.broadcast_closed.clone();
+        let state = self.clone();
+        ui.show_viewport_deferred(
+            eframe::egui::ViewportId::from_hash_of("conclave_server_broadcast"),
+            eframe::egui::ViewportBuilder::default()
+                .with_title("Broadcast")
+                .with_inner_size([400.0, 220.0])
+                .with_resizable(true),
+            move |context, _class| {
+                if context.input(|i| i.viewport().close_requested()) {
+                    closed.store(true, Ordering::Relaxed);
+                    context.request_repaint_of(eframe::egui::ViewportId::ROOT);
+                    context.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+                    return;
+                }
+
+                // Kept while the window is closed, so a half-written message survives.
+                let draft_id = eframe::egui::Id::unique("conclave_server_broadcast_draft");
+                let mut draft: String = context.data(|d| d.get_temp(draft_id).unwrap_or_default());
+                let mut sent = false;
+
+                eframe::egui::Panel::bottom("conclave_server_broadcast_send").show(
+                    context,
+                    |inner_ui| {
+                        inner_ui.add_space(4.0);
+                        let message = draft.trim().to_string();
+                        let sendable = !message.is_empty() && message.len() <= MAX_BROADCAST_LEN;
+                        inner_ui.horizontal(|inner_ui| {
+                            inner_ui.label(
+                                eframe::egui::RichText::new(format!(
+                                    "{} / {MAX_BROADCAST_LEN}",
+                                    draft.len()
+                                ))
+                                .weak()
+                                .small(),
+                            );
+                            inner_ui.with_layout(
+                                eframe::egui::Layout::right_to_left(eframe::egui::Align::Center),
+                                |inner_ui| {
+                                    if inner_ui
+                                        .add_enabled(sendable, eframe::egui::Button::new("Send"))
+                                        .clicked()
+                                    {
+                                        let state = state.clone();
+                                        tokio::spawn(async move {
+                                            if let Err(e) = state
+                                                .send_broadcast(message, Timestamp::now(), true)
+                                                .await
+                                            {
+                                                error!("Failed to send the broadcast: {e}");
+                                            }
+                                        });
+                                        sent = true;
+                                    }
+                                },
+                            );
+                        });
+                        inner_ui.add_space(4.0);
+                    },
+                );
+                eframe::egui::CentralPanel::default().show(context, |inner_ui| {
+                    inner_ui.label("Shown as a pop-up to every user connected right now.");
+                    inner_ui.add_space(4.0);
+                    inner_ui.add_sized(
+                        inner_ui.available_size(),
+                        eframe::egui::TextEdit::multiline(&mut draft)
+                            .char_limit(MAX_BROADCAST_LEN)
+                            .hint_text("e.g. The server restarts in 10 minutes"),
+                    );
+                });
+
+                if sent {
+                    draft.clear();
+                    closed.store(true, Ordering::Relaxed);
+                    context.request_repaint_of(eframe::egui::ViewportId::ROOT);
+                }
+                context.data_mut(|d| d.insert_temp(draft_id, draft));
+            },
+        );
+    }
+
     /// The one window that ever shows an admin password, whether it is the one
     /// generated on first run or a later replacement. It stays up until the
     /// administrator confirms having read it, and the password is zeroized as
@@ -5263,6 +5406,9 @@ impl eframe::App for State {
         if self.version_closed.swap(false, Ordering::Relaxed) {
             self.show_version = false;
         }
+        if self.broadcast_closed.swap(false, Ordering::Relaxed) {
+            self.show_broadcast = false;
+        }
 
         self.menu_bar(ui);
 
@@ -5289,6 +5435,7 @@ impl eframe::App for State {
 
         self.admin_password_window(ui);
         self.version_window(ui);
+        self.broadcast_window(ui);
 
         if self.log {
             ui.show_viewport_deferred(

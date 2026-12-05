@@ -179,6 +179,8 @@ pub struct Windows {
     pub users: WindowSet<String>,
     /// Per-server administration (admin connections only), keyed by server key
     pub admin: WindowSet<String>,
+    /// Per-server broadcast composer (admin connections only), keyed by server key
+    pub broadcast: WindowSet<String>,
     /// Chatrooms, keyed by (server key, room id)
     pub chats: WindowSet<(String, u16)>,
     /// Direct messages, keyed by (server key, peer connection id)

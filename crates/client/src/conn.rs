@@ -13,7 +13,7 @@ use conclave_common::server::{
     ServerMessagesEncrypted, UserDetails,
 };
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Not;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -128,6 +128,22 @@ pub struct DmReaction {
 
     /// Whether this side put it there.
     pub mine: bool,
+}
+
+/// Most broadcasts kept waiting to be read; older ones are dropped beyond this.
+const MAX_PENDING_BROADCASTS: usize = 20;
+
+/// A message an administrator sent to everyone on the server, waiting to be shown.
+#[derive(Clone, Debug)]
+pub struct Broadcast {
+    /// Message contents
+    pub message: String,
+
+    /// When the administrator sent it (UTC; the GUI shows it in local time)
+    pub sent: Timestamp,
+
+    /// If the broadcast was sent from the console rather than a logged-in admin
+    pub console: bool,
 }
 
 /// A single direct message in a conversation with another user. History is not
@@ -412,6 +428,9 @@ pub struct ConclaveConnection {
     /// is not already open; drained by the GUI each frame.
     pub(crate) dm_open_requests: Arc<std::sync::RwLock<Vec<u16>>>,
 
+    /// Administrator broadcasts not yet dismissed, oldest first.
+    pub(crate) broadcasts: Arc<std::sync::RwLock<VecDeque<Broadcast>>>,
+
     /// File transfers with other users, keyed by [`transfer_key`]. Holds only
     /// each transfer's metadata: the bytes are streamed to or from disk.
     pub(crate) transfers: Arc<std::sync::RwLock<HashMap<u64, FileTransfer>>>,
@@ -491,6 +510,7 @@ impl ConclaveConnection {
             file_notice: Arc::new(std::sync::RwLock::new(None)),
             dms: Arc::new(std::sync::RwLock::new(HashMap::new())),
             dm_open_requests: Arc::new(std::sync::RwLock::new(Vec::new())),
+            broadcasts: Arc::new(std::sync::RwLock::new(VecDeque::new())),
             transfers: Arc::new(std::sync::RwLock::new(HashMap::new())),
             incoming_files: Arc::new(std::sync::RwLock::new(HashMap::new())),
             next_transfer_id: Arc::new(AtomicU32::new(0)),
@@ -582,6 +602,24 @@ impl ConclaveConnection {
                             .server_banner
                             .write()
                             .unwrap_or_else(std::sync::PoisonError::into_inner) = banner;
+                    }
+                    ClientMessagesEncrypted::Broadcast {
+                        message,
+                        timestamp,
+                        console,
+                    } => {
+                        let mut broadcasts = conn_clone
+                            .broadcasts
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if broadcasts.len() >= MAX_PENDING_BROADCASTS {
+                            broadcasts.pop_front();
+                        }
+                        broadcasts.push_back(Broadcast {
+                            message,
+                            sent: timestamp,
+                            console,
+                        });
                     }
                     ClientMessagesEncrypted::ForumThreadsResponse { topic, threads } => {
                         conn_clone
@@ -1204,6 +1242,27 @@ impl ConclaveConnection {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+
+    /// The oldest administrator broadcast not yet dismissed, and how many are
+    /// waiting in all (including it).
+    #[must_use]
+    pub fn pending_broadcast(&self) -> Option<(Broadcast, usize)> {
+        let broadcasts = self
+            .broadcasts
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        broadcasts
+            .front()
+            .map(|broadcast| (broadcast.clone(), broadcasts.len()))
+    }
+
+    /// Dismiss the oldest waiting administrator broadcast.
+    pub fn dismiss_broadcast(&self) {
+        self.broadcasts
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front();
     }
 
     /// A snapshot of the direct-message conversation with `peer`.
@@ -2508,6 +2567,25 @@ impl ConclaveConnection {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// (Admin) Send a message to everyone on the server, shown to each of them
+    /// (this user included) as a pop-up. Stamped with the current time.
+    ///
+    /// # Errors
+    ///
+    /// Network errors are possible.
+    pub async fn admin_send_broadcast(&self, message: String) -> Result<()> {
+        self.send_request(
+            &ServerMessagesEncrypted::AdministrativeRequest(
+                ServerAdminMessagesEncrypted::SendBroadcast {
+                    topic: message,
+                    timestamp: Timestamp::now(),
+                },
+            )
+            .to_vec(),
+        )
+        .await
     }
 
     /// (Admin) Set the server's display name.

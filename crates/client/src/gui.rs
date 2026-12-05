@@ -3,6 +3,7 @@
 use conclave_client::config::{BookmarkEntry, KnownHost, UserAuth};
 use conclave_client::conn::{ChatLine, ConclaveConnection, DmBody, FileTransfer, TransferState};
 use conclave_client::{Client, DiscoveredServer, discover_servers};
+use conclave_common::admin::server::MAX_BROADCAST_LEN;
 use conclave_common::forum::ForumPost;
 use conclave_common::group::{GroupTag, audience};
 use conclave_common::poll::{
@@ -1966,6 +1967,8 @@ impl eframe::App for ConclaveGUI {
         self.file_windows(ui, &conn_snapshots);
         self.forum_windows(ui, &conn_snapshots);
         self.admin_windows(ui, &conn_snapshots);
+        self.broadcast_compose_windows(ui, &conn_snapshots);
+        Self::broadcast_windows(ui, &conn_snapshots);
         self.root_window(ui, &conn_snapshots);
     }
 }
@@ -2028,6 +2031,7 @@ impl ConclaveGUI {
         }
         w.users.drain_closed();
         w.admin.drain_closed();
+        w.broadcast.drain_closed();
 
         // Keep the live tracker-server subscription running exactly while the
         // window is open: start it on open, stop it (drop the handle) on close.
@@ -3756,6 +3760,7 @@ impl ConclaveGUI {
             self.seen_servers.retain(|k| live.contains(k));
             self.windows.users.retain(|k| live.contains(k));
             self.windows.admin.retain(|k| live.contains(k));
+            self.windows.broadcast.retain(|k| live.contains(k));
         }
 
         conn_snapshots
@@ -3771,6 +3776,7 @@ impl ConclaveGUI {
             let active_conns = self.active_connections.clone();
             let open_users = self.windows.users.clone();
             let open_admin = self.windows.admin.clone();
+            let open_broadcast = self.windows.broadcast.clone();
             let open_files = self.windows.files.clone();
             let open_chats = self.windows.chats.clone();
             let open_forums = self.windows.forums.clone();
@@ -3864,6 +3870,10 @@ impl ConclaveGUI {
                                                 // connections holding admin rights.
                                                 if is_admin && ui.button("Admin").clicked() {
                                                     open_admin.open(key.clone());
+                                                    repaint_root = true;
+                                                }
+                                                if is_admin && ui.button("Broadcast…").clicked() {
+                                                    open_broadcast.open(key.clone());
                                                     repaint_root = true;
                                                 }
                                                 ui.separator();
@@ -5320,6 +5330,188 @@ impl ConclaveGUI {
                     windows.handle_close(ctx, &key_owned);
 
                     conclave_client::adminui::admin_ui(ctx, &conn, &key_owned);
+                },
+            );
+        }
+    }
+
+    /// Render each open broadcast composer: a window to write a message and send
+    /// it to everyone on that server. Admin connections only; the server refuses
+    /// it from anyone else regardless.
+    #[inline]
+    fn broadcast_compose_windows(&mut self, ui: &mut egui::Ui, conn_snapshots: &[ConnSnapshot]) {
+        let open_keys = self.windows.broadcast.keys();
+
+        for (key, name, _active, conn) in conn_snapshots {
+            if !open_keys.contains(key) || !conn.is_admin() {
+                continue;
+            }
+            let conn = conn.clone();
+            let key_owned = key.clone();
+            let windows = self.windows.broadcast.clone();
+            let active_server = self.active_server.clone();
+
+            ui.ctx().show_viewport_deferred(
+                egui::ViewportId::from_hash_of(format!("server_broadcast_compose:{key}")),
+                egui::ViewportBuilder::default()
+                    .with_title(format!("Broadcast — {name}"))
+                    .with_inner_size([400.0, 220.0])
+                    .with_resizable(true),
+                move |ctx, _class| {
+                    note_active_server(&active_server, ctx, &key_owned);
+                    if windows.handle_close(ctx, &key_owned) {
+                        return;
+                    }
+
+                    // Kept while the window is closed, so a half-written message survives.
+                    let draft_id = egui::Id::unique(format!("broadcast_draft:{key_owned}"));
+                    let mut draft: String = ctx.data(|d| d.get_temp(draft_id).unwrap_or_default());
+                    let mut sent = false;
+
+                    egui::Panel::bottom(format!("server_broadcast_send:{key_owned}")).show(
+                        ctx,
+                        |ui| {
+                            ui.add_space(4.0);
+                            let message = draft.trim().to_string();
+                            let sendable =
+                                !message.is_empty() && message.len() <= MAX_BROADCAST_LEN;
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} / {MAX_BROADCAST_LEN}",
+                                        draft.len()
+                                    ))
+                                    .weak()
+                                    .small(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add_enabled(sendable, egui::Button::new("Send"))
+                                            .clicked()
+                                        {
+                                            let conn = conn.clone();
+                                            tokio::spawn(async move {
+                                                let _ = conn.admin_send_broadcast(message).await;
+                                            });
+                                            sent = true;
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+                        },
+                    );
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.label("Shown as a pop-up to every user connected right now.");
+                        ui.add_space(4.0);
+                        ui.add_sized(
+                            ui.available_size(),
+                            egui::TextEdit::multiline(&mut draft)
+                                .char_limit(MAX_BROADCAST_LEN)
+                                .hint_text("e.g. The server restarts in 10 minutes"),
+                        );
+                    });
+
+                    if sent {
+                        draft.clear();
+                        windows.remove(&key_owned);
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                    ctx.data_mut(|d| d.insert_temp(draft_id, draft));
+                },
+            );
+        }
+    }
+
+    /// Pop up administrator broadcasts: one window per server, showing its oldest
+    /// unread broadcast until it is dismissed, then the next.
+    #[inline]
+    fn broadcast_windows(ui: &mut egui::Ui, conn_snapshots: &[ConnSnapshot]) {
+        for (key, name, _active, conn) in conn_snapshots {
+            if conn.pending_broadcast().is_none() {
+                continue;
+            }
+            let conn = conn.clone();
+            let key_owned = key.clone();
+
+            ui.ctx().show_viewport_deferred(
+                egui::ViewportId::from_hash_of(format!("server_broadcast:{key}")),
+                egui::ViewportBuilder::default()
+                    .with_title(format!("Message from {name}"))
+                    .with_inner_size([380.0, 200.0])
+                    .with_resizable(true)
+                    .with_active(true),
+                move |ctx, _class| {
+                    let Some((broadcast, waiting)) = conn.pending_broadcast() else {
+                        return;
+                    };
+
+                    // Closing the window counts as reading the message. If more are
+                    // waiting, keep the window and show the next one instead.
+                    if ctx.input(|i| i.viewport().close_requested()) {
+                        conn.dismiss_broadcast();
+                        if waiting > 1 {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                        }
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        return;
+                    }
+
+                    let mut dismissed = false;
+                    egui::Panel::bottom(format!("server_broadcast_buttons:{key_owned}")).show(
+                        ctx,
+                        |ui| {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if waiting > 1 {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} more waiting",
+                                            waiting - 1
+                                        ))
+                                        .weak()
+                                        .small(),
+                                    );
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        dismissed = ui.button("OK").clicked();
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+                        },
+                    );
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let sender = if broadcast.console {
+                            "From the server console"
+                        } else {
+                            "From an administrator"
+                        };
+                        ui.label(egui::RichText::new(sender).strong());
+                        ui.label(
+                            egui::RichText::new(
+                                local_time(broadcast.sent)
+                                    .strftime("%Y-%m-%d %H:%M:%S %Z")
+                                    .to_string(),
+                            )
+                            .weak(),
+                        );
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            ui.add(egui::Label::new(&broadcast.message).wrap().selectable(true));
+                        });
+                    });
+
+                    if dismissed {
+                        conn.dismiss_broadcast();
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                    // Broadcasts arrive from the network; check for the next one.
+                    ctx.request_repaint_after(std::time::Duration::from_millis(500));
                 },
             );
         }
