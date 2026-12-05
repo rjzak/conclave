@@ -19,6 +19,7 @@ use conclave_common::forum::{
     ForumPost, ForumSignature, ForumThreadInfo, ForumTopic, NewForumPost, NewForumThread,
 };
 use conclave_common::group::GroupTag;
+use conclave_common::group_dm::{GroupId, MAX_GROUP_MEMBERS};
 use conclave_common::net::DEFAULT_REKEY_INTERVAL;
 use conclave_common::net::tcp::{
     DefaultEncryptedStream, EncryptedRead, EncryptedWrite, random_keypair,
@@ -29,8 +30,9 @@ use conclave_common::reaction::{
 };
 use conclave_common::server::{
     AuthRequest, ChatEvent, ChatTopic, ChatroomInfo, ClientMessagesEncrypted, ConnectedUser,
-    IDLE_TIMEOUT_MINUTES, MAX_AVATAR_BYTES, MAX_BANNER_BYTES, ServerError, ServerInformation,
-    ServerMessagesEncrypted, UserAuthentication, UserDetails, unencrypted,
+    GroupKeyDelivery, GroupMember, IDLE_TIMEOUT_MINUTES, MAX_AVATAR_BYTES, MAX_BANNER_BYTES,
+    ServerError, ServerInformation, ServerMessagesEncrypted, UserAuthentication, UserDetails,
+    unencrypted,
 };
 use conclave_common::tracker::TrackerProtocol::AdvertiseServer;
 use conclave_common::tracker::{Advertise, Tracker, TrackerWithKey};
@@ -360,6 +362,10 @@ pub struct State {
     /// recipient agreed to.
     dm_transfers: Arc<RwLock<HashMap<(u16, u32), DmTransfer>>>,
 
+    /// Group conversations being relayed: each group's member connection ids, in
+    /// the order they joined. The server never holds a group's key.
+    groups: Arc<RwLock<HashMap<GroupId, Vec<u16>>>>,
+
     /// Optional server banner image (a 512×128 PNG), shown by clients.
     banner: Arc<RwLock<Option<Vec<u8>>>>,
 
@@ -549,6 +555,7 @@ impl State {
                 forum_viewers: Arc::new(RwLock::new(HashMap::new())),
                 next_chat_message_id: Arc::new(AtomicU32::new(0)),
                 dm_transfers: Arc::new(RwLock::new(HashMap::new())),
+                groups: Arc::new(RwLock::new(HashMap::new())),
                 banner: Arc::new(RwLock::new(None)),
                 serving: Arc::new(AtomicBool::new(false)),
                 mdns: mdns.then(|| ServiceDaemon::new().expect("Failed to start Multicast DNS")),
@@ -749,6 +756,7 @@ impl State {
             forum_viewers: Arc::new(RwLock::new(HashMap::new())),
             next_chat_message_id: Arc::new(AtomicU32::new(0)),
             dm_transfers: Arc::new(RwLock::new(HashMap::new())),
+            groups: Arc::new(RwLock::new(HashMap::new())),
             banner: Arc::new(RwLock::new(banner)),
             serving: Arc::new(AtomicBool::new(false)),
             mdns: mdns.then(|| ServiceDaemon::new().expect("Failed to start Multicast DNS")),
@@ -2755,9 +2763,34 @@ impl State {
                     transfer,
                     size,
                     name,
+                    group,
                 } => {
-                    if let Some(refusal) = self.dm_file_offer(&user, to, transfer, size, name).await
+                    if let Some(refusal) = self
+                        .dm_file_offer(&user, to, transfer, size, name, group)
+                        .await
                     {
+                        reply(&write, &addr, &refusal).await;
+                    }
+                }
+
+                ServerMessagesEncrypted::GroupCreate { group, invites } => {
+                    if let Some(refusal) = self.group_create(&user, group, invites).await {
+                        reply(&write, &addr, &refusal).await;
+                    }
+                }
+
+                ServerMessagesEncrypted::GroupInvite { group, invites } => {
+                    if let Some(refusal) = self.group_invite(&user, group, invites).await {
+                        reply(&write, &addr, &refusal).await;
+                    }
+                }
+
+                ServerMessagesEncrypted::GroupLeave { group } => {
+                    self.group_leave(user.id, group).await;
+                }
+
+                ServerMessagesEncrypted::GroupMessage { group, payload } => {
+                    if let Some(refusal) = self.group_message(user.id, group, payload).await {
                         reply(&write, &addr, &refusal).await;
                     }
                 }
@@ -2823,6 +2856,7 @@ impl State {
         self.forum_leave_all(user.id).await;
         self.dm_file_disconnect(user.id).await;
         self.connections.write().await.retain(|c| c.addr != addr);
+        self.group_leave_all(user.id).await;
         self.broadcast_user_list().await;
         self.notify_trackers();
     }
@@ -3394,10 +3428,28 @@ impl State {
         transfer: u32,
         size: u64,
         name: Vec<u8>,
+        group: Option<GroupId>,
     ) -> Option<ClientMessagesEncrypted> {
         use conclave_common::server::{MAX_DM_FILE_NAME_BYTES, MAX_DM_FILE_TRANSFERS};
 
         let refuse = |reason: &str| Some(Self::dm_file_failure(to, transfer, true, reason));
+
+        // A file shared in a group goes to each member as its own transfer, so a
+        // sender may have one per member in flight on top of the usual allowance.
+        let max_transfers = if let Some(group) = group {
+            let both_members = self
+                .groups
+                .read()
+                .await
+                .get(&group)
+                .is_some_and(|members| members.contains(&from.id) && members.contains(&to));
+            if !both_members {
+                return refuse("That user is not in this group conversation");
+            }
+            MAX_DM_FILE_TRANSFERS + MAX_GROUP_MEMBERS
+        } else {
+            MAX_DM_FILE_TRANSFERS
+        };
 
         if name.is_empty() || name.len() > MAX_DM_FILE_NAME_BYTES {
             return refuse("File name is missing or too long");
@@ -3424,7 +3476,7 @@ impl State {
                 .keys()
                 .filter(|(sender, _)| *sender == from.id)
                 .count()
-                >= MAX_DM_FILE_TRANSFERS
+                >= max_transfers
             {
                 return refuse("Too many file transfers in progress");
             }
@@ -3448,10 +3500,211 @@ impl State {
                 transfer,
                 size,
                 name,
+                group,
             },
         )
         .await;
         None
+    }
+
+    // ── Group conversations ───────────────────────────────────────────────
+
+    /// The refusal sent back for a group request.
+    #[inline]
+    fn group_failure(group: GroupId, reason: impl Into<String>) -> ClientMessagesEncrypted {
+        ClientMessagesEncrypted::GroupFailed {
+            group,
+            reason: reason.into(),
+        }
+    }
+
+    /// Start a group conversation with `from` as its first member, adding and
+    /// handing the key to each invited user. Returns a refusal for `from` if the
+    /// group can't be started.
+    async fn group_create(
+        &self,
+        from: &ConnectedUser,
+        group: GroupId,
+        invites: Vec<GroupKeyDelivery>,
+    ) -> Option<ClientMessagesEncrypted> {
+        {
+            let mut groups = self.groups.write().await;
+            if groups.contains_key(&group) {
+                return Some(Self::group_failure(
+                    group,
+                    "That group id is already in use",
+                ));
+            }
+            groups.insert(group, vec![from.id]);
+        }
+        self.group_add_members(from.id, group, invites).await;
+        None
+    }
+
+    /// Add users to a group `from` is a member of, handing each the key.
+    async fn group_invite(
+        &self,
+        from: &ConnectedUser,
+        group: GroupId,
+        invites: Vec<GroupKeyDelivery>,
+    ) -> Option<ClientMessagesEncrypted> {
+        let is_member = self
+            .groups
+            .read()
+            .await
+            .get(&group)
+            .is_some_and(|members| members.contains(&from.id));
+        if !is_member {
+            return Some(Self::group_failure(
+                group,
+                "You are not in that group conversation",
+            ));
+        }
+        self.group_add_members(from.id, group, invites).await;
+        None
+    }
+
+    /// Add each invited user who is connected and not already a member, up to
+    /// the group's size limit, relay their key, then tell every member the new
+    /// membership. Invitations the server can't honour are reported to `from`.
+    async fn group_add_members(&self, from: u16, group: GroupId, invites: Vec<GroupKeyDelivery>) {
+        let mut delivered = Vec::new();
+        let mut refused = Vec::new();
+        for invite in invites {
+            let present = self.connection_present(invite.to).await;
+            let mut groups = self.groups.write().await;
+            let Some(members) = groups.get_mut(&group) else {
+                return;
+            };
+            if members.contains(&invite.to) {
+                continue;
+            }
+            if !present {
+                refused.push("a user who has since disconnected");
+            } else if members.len() >= MAX_GROUP_MEMBERS {
+                refused.push("users past the group's size limit");
+            } else {
+                members.push(invite.to);
+                delivered.push(invite);
+            }
+        }
+
+        for invite in delivered {
+            self.send_to_connection(
+                invite.to,
+                &ClientMessagesEncrypted::GroupInvited {
+                    group,
+                    from,
+                    key: invite.key,
+                },
+            )
+            .await;
+        }
+        refused.dedup();
+        for reason in refused {
+            self.send_to_connection(
+                from,
+                &Self::group_failure(group, format!("Could not add {reason}")),
+            )
+            .await;
+        }
+        self.broadcast_group_members(group).await;
+    }
+
+    /// Take a user out of a group conversation, telling those left. The group
+    /// ends when its last member leaves.
+    async fn group_leave(&self, connection_id: u16, group: GroupId) {
+        let removed = {
+            let mut groups = self.groups.write().await;
+            let Some(members) = groups.get_mut(&group) else {
+                return;
+            };
+            let before = members.len();
+            members.retain(|&member| member != connection_id);
+            let removed = members.len() != before;
+            if members.is_empty() {
+                groups.remove(&group);
+            }
+            removed
+        };
+        if removed {
+            self.broadcast_group_members(group).await;
+        }
+    }
+
+    /// Take a departing connection out of every group conversation it was in.
+    async fn group_leave_all(&self, connection_id: u16) {
+        let groups: Vec<GroupId> = self
+            .groups
+            .read()
+            .await
+            .iter()
+            .filter(|(_, members)| members.contains(&connection_id))
+            .map(|(group, _)| *group)
+            .collect();
+        for group in groups {
+            self.group_leave(connection_id, group).await;
+        }
+    }
+
+    /// Relay a sealed message from a member to the group's other members.
+    async fn group_message(
+        &self,
+        from: u16,
+        group: GroupId,
+        payload: Vec<u8>,
+    ) -> Option<ClientMessagesEncrypted> {
+        let recipients: Vec<u16> = match self.groups.read().await.get(&group) {
+            Some(members) if members.contains(&from) => members
+                .iter()
+                .copied()
+                .filter(|&member| member != from)
+                .collect(),
+            _ => {
+                return Some(Self::group_failure(
+                    group,
+                    "You are not in that group conversation",
+                ));
+            }
+        };
+        let message = ClientMessagesEncrypted::GroupMessageReceived {
+            group,
+            from,
+            payload,
+        };
+        for member in recipients {
+            self.send_to_connection(member, &message).await;
+        }
+        None
+    }
+
+    /// Tell every member of a group who is in it now.
+    async fn broadcast_group_members(&self, group: GroupId) {
+        let ids = self
+            .groups
+            .read()
+            .await
+            .get(&group)
+            .cloned()
+            .unwrap_or_default();
+        let members: Vec<GroupMember> = {
+            let connections = self.connections.read().await;
+            ids.iter()
+                .filter_map(|id| {
+                    connections
+                        .iter()
+                        .find(|c| c.connection_id == *id)
+                        .map(|c| GroupMember {
+                            id: *id,
+                            display_name: c.user.display_name.clone(),
+                        })
+                })
+                .collect()
+        };
+        let message = ClientMessagesEncrypted::GroupMembers { group, members };
+        for id in ids {
+            self.send_to_connection(id, &message).await;
+        }
     }
 
     /// Relay a recipient's answer to a file offer. Only the user the offer was

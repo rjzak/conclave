@@ -4,6 +4,7 @@ use crate::admin::server::{ClientAdminMessagesEncrypted, ServerAdminMessagesEncr
 use crate::files::FileEntry;
 use crate::forum::{ForumPost, ForumThreadInfo, ForumTopic, NewForumPost, NewForumThread};
 use crate::group::GroupTag;
+use crate::group_dm::GroupId;
 use crate::poll::{Poll, PollVote};
 use crate::reaction::ReactionTally;
 
@@ -577,6 +578,9 @@ pub enum ServerMessagesEncrypted {
         size: u64,
         /// File name, as [`crate::dm`] ciphertext
         name: Vec<u8>,
+        /// The group conversation the file is shared in, if any; both users must
+        /// be members of it. The transfer itself is one-to-one either way.
+        group: Option<GroupId>,
     },
 
     /// Accept or decline a file another user offered.
@@ -619,6 +623,38 @@ pub enum ServerMessagesEncrypted {
         /// are only unique per sender, so both users may hold the same id at
         /// once — one in each direction — and this says which is meant.
         outgoing: bool,
+    },
+
+    /// Start a group conversation with this user as its first member, sending
+    /// its key to each invited user. The server tells everyone the resulting
+    /// membership with [`ClientMessagesEncrypted::GroupMembers`].
+    GroupCreate {
+        /// New group's id, chosen at random by its starter
+        group: GroupId,
+        /// The group key for each invited user
+        invites: Vec<GroupKeyDelivery>,
+    },
+
+    /// Add users to a group conversation this user is a member of.
+    GroupInvite {
+        /// The group
+        group: GroupId,
+        /// The group key for each invited user
+        invites: Vec<GroupKeyDelivery>,
+    },
+
+    /// Leave a group conversation.
+    GroupLeave {
+        /// The group
+        group: GroupId,
+    },
+
+    /// Send a message or reaction to the other members of a group conversation.
+    GroupMessage {
+        /// The group
+        group: GroupId,
+        /// Sealed with the group key by [`crate::group_dm::seal`]
+        payload: Vec<u8>,
     },
 
     /// Do nothing message to keep the connection alive.
@@ -832,6 +868,8 @@ pub enum ClientMessagesEncrypted {
         size: u64,
         /// File name, as [`crate::dm`] ciphertext
         name: Vec<u8>,
+        /// The group conversation the file is shared in, if any
+        group: Option<GroupId>,
     },
 
     /// The recipient's answer to a file this user offered.
@@ -891,6 +929,62 @@ pub enum ClientMessagesEncrypted {
         /// If the broadcast was sent from the console rather than a logged-in admin
         console: bool,
     },
+
+    /// Another user added this user to a group conversation.
+    GroupInvited {
+        /// The group
+        group: GroupId,
+        /// Connection id of whoever added this user; the key is sealed with the
+        /// key this user shares with them
+        from: u16,
+        /// The group key, sealed by [`crate::group_dm::seal_key`]
+        key: Vec<u8>,
+    },
+
+    /// A group conversation's members, sent to all of them whenever it changes.
+    GroupMembers {
+        /// The group
+        group: GroupId,
+        /// Members, in the order they joined
+        members: Vec<GroupMember>,
+    },
+
+    /// A message or reaction relayed from another member of a group conversation.
+    GroupMessageReceived {
+        /// The group
+        group: GroupId,
+        /// Sender's connection id
+        from: u16,
+        /// Sealed with the group key by [`crate::group_dm::seal`]
+        payload: Vec<u8>,
+    },
+
+    /// The server refused a group request.
+    GroupFailed {
+        /// The group
+        group: GroupId,
+        /// Human-readable reason, written by the server
+        reason: String,
+    },
+}
+
+/// A group key sealed for one invited user.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct GroupKeyDelivery {
+    /// Invited user's connection id
+    pub to: u16,
+    /// The group key, sealed by [`crate::group_dm::seal_key`] with the key the
+    /// inviter shares with them
+    pub key: Vec<u8>,
+}
+
+/// A member of a group conversation.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct GroupMember {
+    /// Connection id
+    pub id: u16,
+    /// Display name
+    pub display_name: String,
 }
 
 impl ClientMessagesEncrypted {

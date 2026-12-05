@@ -1980,3 +1980,328 @@ async fn an_admin_broadcast_reaches_everyone() {
 
     server_process.abort();
 }
+
+/// Every file transfer shared in a group conversation, in the order it shows them.
+fn group_transfers(
+    conn: &conclave_client::conn::ConclaveConnection,
+    group: conclave_common::group_dm::GroupId,
+) -> Vec<conclave_client::conn::FileTransfer> {
+    use conclave_client::conn::DmBody;
+
+    conn.group(group)
+        .map(|g| g.lines)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|line| match line.body {
+            DmBody::File(key) => conn.file_transfer(key),
+            DmBody::Text(_) | DmBody::Notice(_) => None,
+        })
+        .collect()
+}
+
+/// The texts said in a group conversation, as `(author name, text)`.
+fn group_texts(
+    conn: &conclave_client::conn::ConclaveConnection,
+    group: conclave_common::group_dm::GroupId,
+) -> Vec<(String, String)> {
+    use conclave_client::conn::DmBody;
+
+    conn.group(group)
+        .map(|g| g.lines)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|line| match line.body {
+            DmBody::Text(text) => Some((line.author_name, text)),
+            DmBody::File(_) | DmBody::Notice(_) => None,
+        })
+        .collect()
+}
+
+/// A group conversation: started by one user, joined by another added later,
+/// with messages, reactions and a shared file reaching exactly its members,
+/// and members leaving by choice or by disconnecting.
+#[allow(clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn group_direct_messages_reach_only_the_group() {
+    use conclave_client::conn::TransferState;
+
+    const PORT: u16 = 8101;
+
+    let _wire = wire_stats(
+        "group_direct_messages_reach_only_the_group",
+        &[(Service::Server, PORT)],
+    )
+    .await;
+
+    let tempdir = TempDir::new("conclave_group_dm").unwrap();
+    let server_db = tempdir.path().join(format!("group_{}.db", Uuid::new_v4()));
+    let (server, _password) = conclave_server::State::new(
+        "Group Server".into(),
+        "Description".into(),
+        LOCALHOST,
+        Some("localhost".into()),
+        backend(PORT),
+        false,
+        server_db,
+    )
+    .unwrap();
+    let server = Arc::new(server);
+    let server_clone = server.clone();
+    let server_process = tokio::spawn(async move { server_clone.serve().await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let connect = async |name: &str| {
+        conclave_client::Client::new(
+            tempdir
+                .path()
+                .join(format!("{name}_{}.toml", Uuid::new_v4())),
+        )
+        .unwrap()
+        .connect(
+            LOCALHOST.to_string().as_str(),
+            PORT,
+            true,
+            name.to_string(),
+            None,
+            None,
+            None,
+            String::new(),
+            std::collections::BTreeMap::new(),
+        )
+        .await
+        .unwrap()
+    };
+    let alice = connect("alice").await;
+    let bob = connect("bob").await;
+    let carol = connect("carol").await;
+    let dave = connect("dave").await;
+
+    // Everyone needs the whole roster, for connection ids and identity keys.
+    for conn in [&alice, &bob, &carol, &dave] {
+        eventually("the full roster", || {
+            (conn.get_connected_users().len() == 4 && conn.my_connection_id().is_some())
+                .then_some(())
+        })
+        .await;
+    }
+    let id_of = |name: &str| {
+        alice
+            .get_connected_users()
+            .into_iter()
+            .find(|u| u.display_name == name)
+            .map(|u| u.id)
+            .unwrap()
+    };
+    let (alice_id, bob_id, carol_id) = (id_of("alice"), id_of("bob"), id_of("carol"));
+    let member_ids = |conn: &conclave_client::conn::ConclaveConnection, group| {
+        conn.group(group)
+            .map(|g| g.members.iter().map(|m| m.id).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+
+    // ── Alice starts a group with Bob ─────────────────────────────────────
+    let group = alice.create_group(&[bob_id], Some("Lunch")).await.unwrap();
+    for conn in [&alice, &bob] {
+        eventually("both to see the membership", || {
+            (member_ids(conn, group) == vec![alice_id, bob_id]).then_some(())
+        })
+        .await;
+    }
+    assert!(carol.group(group).is_none());
+    assert_eq!(bob.take_group_open_requests(), vec![group]);
+    // The name came with the key.
+    assert_eq!(bob.group(group).unwrap().name.as_deref(), Some("Lunch"));
+
+    // Any member can rename it; everyone sees the new name, and who changed it.
+    bob.rename_group(group, Some("  Lunch crew "))
+        .await
+        .unwrap();
+    eventually("alice to see the new name", || {
+        (alice.group(group)?.name.as_deref() == Some("Lunch crew")).then_some(())
+    })
+    .await;
+    assert!(
+        alice.group(group).unwrap().lines.iter().any(|l| matches!(
+            &l.body,
+            conclave_client::conn::DmBody::Notice(n) if n == "bob renamed the conversation to “Lunch crew”"
+        )),
+        "no rename notice"
+    );
+    assert!(
+        bob.rename_group(
+            group,
+            Some(&"x".repeat(conclave_common::group_dm::MAX_GROUP_NAME_BYTES + 1))
+        )
+        .await
+        .is_err()
+    );
+
+    alice
+        .send_group_message(group, "Lunch at noon?".into())
+        .await
+        .unwrap();
+    eventually("bob to read it", || {
+        group_texts(&bob, group)
+            .contains(&("alice".to_string(), "Lunch at noon?".to_string()))
+            .then_some(())
+    })
+    .await;
+
+    // Bob reacts; Alice sees it, counted as Bob's rather than hers.
+    let message_id = bob
+        .group(group)
+        .unwrap()
+        .lines
+        .iter()
+        .find(|l| l.author == Some(alice_id))
+        .and_then(|l| l.id)
+        .unwrap();
+    bob.react_group(group, alice_id, message_id, "👍", true)
+        .await
+        .unwrap();
+    let tallies = eventually("alice to see the reaction", || {
+        let line = alice
+            .group(group)?
+            .lines
+            .into_iter()
+            .find(|l| l.author == Some(alice_id) && l.id == Some(message_id))?;
+        let tallies = line.reaction_tallies(Some(alice_id));
+        (!tallies.is_empty()).then_some(tallies)
+    })
+    .await;
+    assert_eq!(tallies[0].emoji, "👍");
+    assert_eq!(tallies[0].count(), 1);
+    assert!(!tallies[0].mine);
+
+    // ── Bob adds Carol, with the same key ─────────────────────────────────
+    bob.invite_to_group(group, &[carol_id]).await.unwrap();
+    for conn in [&alice, &bob, &carol] {
+        eventually("everyone to see carol in", || {
+            (member_ids(conn, group) == vec![alice_id, bob_id, carol_id]).then_some(())
+        })
+        .await;
+    }
+    // Nothing is kept, so Carol has only what's said from now on — but she
+    // does get the current name, with the key.
+    assert!(group_texts(&carol, group).is_empty());
+    assert_eq!(
+        carol.group(group).unwrap().name.as_deref(),
+        Some("Lunch crew")
+    );
+
+    // Removing the name shows the conversation by its members instead.
+    carol.rename_group(group, None).await.unwrap();
+    eventually("the name to be gone for alice", || {
+        let g = alice.group(group)?;
+        (g.name.is_none() && g.title() == "alice, bob, carol").then_some(())
+    })
+    .await;
+
+    carol
+        .send_group_message(group, "Count me in".into())
+        .await
+        .unwrap();
+    for conn in [&alice, &bob] {
+        eventually("carol's message to arrive", || {
+            group_texts(conn, group)
+                .contains(&("carol".to_string(), "Count me in".to_string()))
+                .then_some(())
+        })
+        .await;
+    }
+    // Dave, who isn't in it, has heard nothing.
+    assert!(dave.groups().is_empty());
+
+    // ── Alice shares a file: each member answers on their own ─────────────
+    let payload: Vec<u8> = (0..150_000u32).map(|i| (i % 251) as u8).collect();
+    let source = tempdir.path().join("menu.bin");
+    std::fs::write(&source, &payload).unwrap();
+    alice.offer_group_file(group, &source).await.unwrap();
+
+    let bob_offer = eventually("bob's offer", || {
+        group_transfers(&bob, group).into_iter().next()
+    })
+    .await;
+    let carol_offer = eventually("carol's offer", || {
+        group_transfers(&carol, group).into_iter().next()
+    })
+    .await;
+    assert_eq!(bob_offer.name, "menu.bin");
+    let destination = tempdir.path().join("bobs_menu.bin");
+    bob.accept_file(bob_offer.key, destination.clone())
+        .await
+        .unwrap();
+    carol.decline_file(carol_offer.key).await.unwrap();
+
+    eventually("bob's copy to arrive", || {
+        (bob.file_transfer(bob_offer.key)?.state == TransferState::Complete).then_some(())
+    })
+    .await;
+    assert_eq!(std::fs::read(&destination).unwrap(), payload);
+    // Alice sees one transfer per member, each settled its own way.
+    let mut outcomes: Vec<(u16, TransferState)> = eventually("both answers", || {
+        let outcomes: Vec<_> = group_transfers(&alice, group)
+            .into_iter()
+            .map(|t| (t.peer, t.state))
+            .collect();
+        outcomes
+            .iter()
+            .all(|(_, s)| matches!(s, TransferState::Complete | TransferState::Declined))
+            .then_some(outcomes)
+    })
+    .await;
+    outcomes.sort_by_key(|(peer, _)| *peer);
+    let mut expected = vec![
+        (bob_id, TransferState::Complete),
+        (carol_id, TransferState::Declined),
+    ];
+    expected.sort_by_key(|(peer, _)| *peer);
+    assert_eq!(outcomes, expected);
+
+    // ── Carol leaves; Bob disconnects ─────────────────────────────────────
+    carol.leave_group(group).await.unwrap();
+    assert!(carol.group(group).is_none());
+    for conn in [&alice, &bob] {
+        eventually("carol to be gone", || {
+            (member_ids(conn, group) == vec![alice_id, bob_id]).then_some(())
+        })
+        .await;
+    }
+    bob.send_group_message(group, "After carol left".into())
+        .await
+        .unwrap();
+    eventually("alice to read it", || {
+        group_texts(&alice, group)
+            .iter()
+            .any(|(_, t)| t == "After carol left")
+            .then_some(())
+    })
+    .await;
+    assert!(carol.group(group).is_none(), "carol still gets the group");
+
+    bob.disconnect().await.unwrap();
+    eventually("bob to be gone", || {
+        (member_ids(&alice, group) == vec![alice_id]).then_some(())
+    })
+    .await;
+    let notices: Vec<String> = alice
+        .group(group)
+        .unwrap()
+        .lines
+        .into_iter()
+        .filter_map(|l| match l.body {
+            conclave_client::conn::DmBody::Notice(n) => Some(n),
+            _ => None,
+        })
+        .collect();
+    assert!(notices.iter().any(|n| n == "carol joined"), "{notices:?}");
+    assert!(notices.iter().any(|n| n == "carol left"), "{notices:?}");
+    assert!(notices.iter().any(|n| n == "bob left"), "{notices:?}");
+
+    // Someone outside the group can't post to it.
+    dave.send_group_message(group, "let me in".into())
+        .await
+        .unwrap_err();
+
+    server_process.abort();
+}

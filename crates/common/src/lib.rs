@@ -28,6 +28,9 @@ pub mod pqc;
 /// End-to-end encryption for direct messages between users
 pub mod dm;
 
+/// End-to-end encryption for group direct messages
+pub mod group_dm;
+
 /// Data structures for the optional file-sharing feature
 pub mod files;
 

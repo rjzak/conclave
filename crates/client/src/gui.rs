@@ -6,6 +6,7 @@ use conclave_client::{Client, DiscoveredServer, discover_servers};
 use conclave_common::admin::server::MAX_BROADCAST_LEN;
 use conclave_common::forum::ForumPost;
 use conclave_common::group::{GroupTag, audience};
+use conclave_common::group_dm::MAX_GROUP_NAME_BYTES;
 use conclave_common::poll::{
     MAX_POLL_OPTION, MAX_POLL_OPTIONS, MAX_POLL_QUESTION, MIN_POLL_OPTIONS, NewPoll, Poll,
     PollDuration,
@@ -1964,6 +1965,7 @@ impl eframe::App for ConclaveGUI {
         self.user_windows(ui, &conn_snapshots);
         self.chatroom_windows(ui, &conn_snapshots);
         self.dm_windows(ui, &conn_snapshots);
+        self.group_windows(ui, &conn_snapshots);
         self.file_windows(ui, &conn_snapshots);
         self.forum_windows(ui, &conn_snapshots);
         self.admin_windows(ui, &conn_snapshots);
@@ -3936,6 +3938,7 @@ impl ConclaveGUI {
             let title = format!("Users — {name}");
             let windows = self.windows.users.clone();
             let open_dms = self.windows.dms.clone();
+            let open_groups = self.windows.groups.clone();
             let active_server = self.active_server.clone();
 
             ui.ctx().show_viewport_deferred(
@@ -3959,6 +3962,20 @@ impl ConclaveGUI {
                     let selected: Option<u16> = ctx
                         .data(|d| d.get_temp::<Option<u16>>(selected_id))
                         .flatten();
+
+                    // Group conversations: the ones this user is in, and who is
+                    // ticked for a new one.
+                    let me = conn.my_connection_id();
+                    let groups = conn.groups();
+                    let picked_id = egui::Id::unique(format!("group_pick:{key_owned}"));
+                    let mut picked: Vec<u16> =
+                        ctx.data(|d| d.get_temp(picked_id).unwrap_or_default());
+                    picked.retain(|id| users.iter().any(|u| u.id == *id));
+                    let new_name_id = egui::Id::unique(format!("group_new_name:{key_owned}"));
+                    let mut new_name: String =
+                        ctx.data(|d| d.get_temp(new_name_id).unwrap_or_default());
+                    let mut open_group_request: Option<conclave_common::group_dm::GroupId> = None;
+                    let mut start_group = false;
 
                     let mut details_request: Option<u16> = None;
                     let mut kick_request: Option<u16> = None;
@@ -4035,6 +4052,53 @@ impl ConclaveGUI {
                                 });
                         }
 
+                        // ── Group conversations ───────────────────────────────
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(format!("{} Group conversations", glyph::KEYED))
+                                .strong(),
+                        );
+                        for g in &groups {
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Open").clicked() {
+                                    open_group_request = Some(g.id);
+                                }
+                                ui.label(g.title());
+                            });
+                        }
+                        let others: Vec<_> = users.iter().filter(|u| Some(u.id) != me).collect();
+                        if others.is_empty() {
+                            ui.label(egui::RichText::new("Nobody else is connected.").weak());
+                        } else {
+                            ui.collapsing("Start a group conversation", |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    for user in &others {
+                                        let mut on = picked.contains(&user.id);
+                                        if ui.checkbox(&mut on, &user.display_name).changed() {
+                                            if on {
+                                                picked.push(user.id);
+                                            } else {
+                                                picked.retain(|id| *id != user.id);
+                                            }
+                                        }
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut new_name)
+                                            .char_limit(MAX_GROUP_NAME_BYTES)
+                                            .hint_text("Name (optional)"),
+                                    );
+                                    if ui
+                                        .add_enabled(!picked.is_empty(), egui::Button::new("Start"))
+                                        .clicked()
+                                    {
+                                        start_group = true;
+                                    }
+                                });
+                            });
+                        }
+
                         // ── Selected user's detail panel ──────────────────────
                         if let Some(sel) = selected {
                             if let Some(user) = users.iter().find(|u| u.id == sel) {
@@ -4079,6 +4143,24 @@ impl ConclaveGUI {
                     });
 
                     // Perform queued actions outside the panel closure.
+                    if let Some(group) = open_group_request {
+                        open_groups.open((key_owned.clone(), group));
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                    if start_group {
+                        // The new conversation's window opens by itself.
+                        let peers = std::mem::take(&mut picked);
+                        let name = std::mem::take(&mut new_name);
+                        let conn = conn.clone();
+                        tokio::spawn(async move {
+                            let _ = conn.create_group(&peers, Some(&name)).await;
+                        });
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                    ctx.data_mut(|d| {
+                        d.insert_temp(picked_id, picked);
+                        d.insert_temp(new_name_id, new_name);
+                    });
                     if let Some(peer) = open_dm_request {
                         open_dms.open((key_owned.clone(), peer));
                         ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -4663,6 +4745,322 @@ impl ConclaveGUI {
                     }
                     ctx.data_mut(|d| d.insert_temp(input_id, input));
                     // Messages arrive asynchronously; repaint so they show promptly.
+                    ctx.request_repaint_after(std::time::Duration::from_millis(150));
+                },
+            );
+        }
+    }
+
+    /// Render each open group-conversation window.
+    #[inline]
+    #[allow(clippy::too_many_lines)]
+    fn group_windows(&mut self, ui: &mut egui::Ui, conn_snapshots: &[ConnSnapshot]) {
+        // Drain close requests and drop windows whose server disconnected.
+        // Closing a window only hides it: the conversation goes on, and can be
+        // reopened from the user list.
+        {
+            let live: HashSet<String> = conn_snapshots.iter().map(|(k, ..)| k.clone()).collect();
+            self.windows.groups.drain_closed();
+            self.windows.groups.retain(|(k, _)| live.contains(k));
+        }
+
+        // Open a window for any group with new activity.
+        for (key, _, _, conn) in conn_snapshots {
+            for group in conn.take_group_open_requests() {
+                self.windows.groups.open((key.clone(), group));
+            }
+        }
+
+        for (key, group) in self.windows.groups.keys() {
+            let Some((_, server_name, _, conn)) = conn_snapshots.iter().find(|(k, ..)| *k == key)
+            else {
+                continue;
+            };
+            // Left (or never joined): nothing to show.
+            let Some(conversation) = conn.group(group) else {
+                self.windows.groups.remove(&(key, group));
+                continue;
+            };
+            let conn = conn.clone();
+            let key_owned = key.clone();
+            let title = format!("Group: {} — {server_name}", conversation.title());
+            let windows = self.windows.groups.clone();
+            let active_server = self.active_server.clone();
+
+            ui.ctx().show_viewport_deferred(
+                egui::ViewportId::from_hash_of(format!("group:{key}:{group}")),
+                egui::ViewportBuilder::default()
+                    .with_title(title)
+                    .with_inner_size([480.0, 440.0])
+                    .with_resizable(true),
+                move |ctx, _class| {
+                    note_active_server(&active_server, ctx, &key_owned);
+                    windows.handle_close(ctx, &(key_owned.clone(), group));
+
+                    let Some(conversation) = conn.group(group) else {
+                        return;
+                    };
+                    let me = conn.my_connection_id();
+                    let input_id = egui::Id::unique(format!("group_input:{key_owned}:{group}"));
+                    let mut input: String = ctx.data(|d| d.get_temp(input_id).unwrap_or_default());
+                    let mut send = false;
+                    let mut offer: Option<std::path::PathBuf> = None;
+                    let mut invite: Option<u16> = None;
+                    let mut leave = false;
+                    // Renaming: whether the editor is open, and what's typed in it.
+                    let editing_id =
+                        egui::Id::unique(format!("group_renaming:{key_owned}:{group}"));
+                    let draft_id = egui::Id::unique(format!("group_rename:{key_owned}:{group}"));
+                    let mut editing: bool = ctx.data(|d| d.get_temp(editing_id).unwrap_or(false));
+                    let mut draft: String = ctx.data(|d| d.get_temp(draft_id).unwrap_or_default());
+                    let mut rename: Option<Option<String>> = None;
+
+                    // Top: name, encryption status, members, and membership actions.
+                    egui::Panel::top(format!("group_status:{key_owned}:{group}")).show(ctx, |ui| {
+                        ui.add_space(2.0);
+                        if editing {
+                            ui.horizontal(|ui| {
+                                let response = ui.add(
+                                    egui::TextEdit::singleline(&mut draft)
+                                        .char_limit(MAX_GROUP_NAME_BYTES)
+                                        .hint_text("Conversation name"),
+                                );
+                                let entered = response.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if ui.button("Save").clicked() || entered {
+                                    rename = Some(Some(draft.clone()));
+                                }
+                                if conversation.name.is_some()
+                                    && ui
+                                        .button("Remove name")
+                                        .on_hover_text(
+                                            "Show the conversation by its members' names",
+                                        )
+                                        .clicked()
+                                {
+                                    rename = Some(None);
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    editing = false;
+                                }
+                            });
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.heading(conversation.title());
+                                if ui
+                                    .small_button("✏ Rename")
+                                    .on_hover_text("Change the name everyone in it sees")
+                                    .clicked()
+                                {
+                                    draft = conversation.name.clone().unwrap_or_default();
+                                    editing = true;
+                                }
+                            });
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("{} End-to-end encrypted", glyph::KEYED))
+                                .color(egui::Color32::from_rgb(0x33, 0xaa, 0x33))
+                                .strong(),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new("Members:").strong());
+                            let names: Vec<String> = conversation
+                                .members
+                                .iter()
+                                .map(|m| {
+                                    if Some(m.id) == me {
+                                        format!("{} (you)", m.display_name)
+                                    } else {
+                                        m.display_name.clone()
+                                    }
+                                })
+                                .collect();
+                            ui.label(names.join(", "));
+                        });
+                        ui.horizontal(|ui| {
+                            let candidates: Vec<_> = conn
+                                .get_connected_users()
+                                .into_iter()
+                                .filter(|u| Some(u.id) != me && !conversation.has_member(u.id))
+                                .collect();
+                            ui.add_enabled_ui(!candidates.is_empty(), |ui| {
+                                ui.menu_button("Add…", |ui| {
+                                    for user in &candidates {
+                                        if ui.button(&user.display_name).clicked() {
+                                            invite = Some(user.id);
+                                        }
+                                    }
+                                });
+                            });
+                            if ui
+                                .button("Leave")
+                                .on_hover_text("Leave this conversation for good")
+                                .clicked()
+                            {
+                                leave = true;
+                            }
+                        });
+                        ui.add_space(2.0);
+                    });
+
+                    // Bottom: message composer.
+                    let others = conversation.members.iter().any(|m| Some(m.id) != me);
+                    egui::Panel::bottom(format!("group_compose:{key_owned}:{group}")).show(
+                        ctx,
+                        |ui| {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                let response = ui.add(
+                                    egui::TextEdit::singleline(&mut input)
+                                        .desired_width(ui.available_width() - 100.0)
+                                        .hint_text("Message"),
+                                );
+                                let entered = response.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if (ui.button("Send").clicked() || entered)
+                                    && !input.trim().is_empty()
+                                {
+                                    send = true;
+                                }
+                                // Each other member is offered the file on its
+                                // own and answers for themselves.
+                                if ui
+                                    .add_enabled(others, egui::Button::new("📎"))
+                                    .on_hover_text("Offer a file to everyone in this conversation")
+                                    .clicked()
+                                {
+                                    offer = rfd::FileDialog::new().pick_file();
+                                }
+                            });
+                            ui.add_space(4.0);
+                        },
+                    );
+
+                    let mut react: Option<(u16, u32, ReactionClick)> = None;
+
+                    // Center: the conversation.
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                for line in &conversation.lines {
+                                    ui.scope(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    line.time.strftime("%H:%M:%S").to_string(),
+                                                )
+                                                .weak()
+                                                .monospace(),
+                                            );
+                                            let mine = line.author.is_some() && line.author == me;
+                                            let who = if mine {
+                                                "You".to_string()
+                                            } else {
+                                                line.author_name.clone()
+                                            };
+                                            match &line.body {
+                                                DmBody::Text(text) => {
+                                                    ui.label(
+                                                        egui::RichText::new(format!("{who}:"))
+                                                            .strong(),
+                                                    );
+                                                    ui.label(text);
+                                                }
+                                                DmBody::File(key) => {
+                                                    if let Some(transfer) = conn.file_transfer(*key)
+                                                    {
+                                                        // One row per recipient of a
+                                                        // file this user shared.
+                                                        let who = if transfer.outgoing {
+                                                            format!(
+                                                                "You → {}",
+                                                                conversation
+                                                                    .member_name(transfer.peer)
+                                                            )
+                                                        } else {
+                                                            who
+                                                        };
+                                                        dm_file_entry(ui, &conn, &who, &transfer);
+                                                    }
+                                                }
+                                                DmBody::Notice(notice) => {
+                                                    ui.label(
+                                                        egui::RichText::new(notice)
+                                                            .weak()
+                                                            .italics(),
+                                                    );
+                                                }
+                                            }
+                                        });
+                                        if let (Some(author), Some(id)) = (line.author, line.id) {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.add_space(AVATAR_EDGE);
+                                                let tallies = line.reaction_tallies(me);
+                                                if let Some(click) =
+                                                    compact_reaction_row(ui, &tallies)
+                                                {
+                                                    react = Some((author, id, click));
+                                                }
+                                            });
+                                        }
+                                    });
+                                }
+                            });
+                    });
+
+                    if send {
+                        let message = std::mem::take(&mut input);
+                        let conn = conn.clone();
+                        tokio::spawn(async move {
+                            let _ = conn.send_group_message(group, message).await;
+                        });
+                    }
+                    if let Some(path) = offer {
+                        let conn = conn.clone();
+                        tokio::spawn(async move {
+                            let _ = conn.offer_group_file(group, &path).await;
+                        });
+                    }
+                    if let Some(peer) = invite {
+                        let conn = conn.clone();
+                        tokio::spawn(async move {
+                            let _ = conn.invite_to_group(group, &[peer]).await;
+                        });
+                    }
+                    if let Some((author, message, click)) = react {
+                        let conn = conn.clone();
+                        tokio::spawn(async move {
+                            let _ = conn
+                                .react_group(group, author, message, &click.emoji, click.add)
+                                .await;
+                        });
+                    }
+                    if leave {
+                        let conn = conn.clone();
+                        tokio::spawn(async move {
+                            let _ = conn.leave_group(group).await;
+                        });
+                        windows.remove(&(key_owned.clone(), group));
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                    if let Some(name) = rename {
+                        let conn = conn.clone();
+                        tokio::spawn(async move {
+                            let _ = conn.rename_group(group, name.as_deref()).await;
+                        });
+                        editing = false;
+                        draft.clear();
+                        // The window title follows the name.
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                    ctx.data_mut(|d| {
+                        d.insert_temp(input_id, input);
+                        d.insert_temp(editing_id, editing);
+                        d.insert_temp(draft_id, draft);
+                    });
                     ctx.request_repaint_after(std::time::Duration::from_millis(150));
                 },
             );

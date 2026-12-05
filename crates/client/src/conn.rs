@@ -5,12 +5,15 @@ use conclave_common::files::{DirAcl, FileEntry, ShareInfo};
 use conclave_common::forum::{
     ForumPost, ForumSignature, ForumThreadInfo, ForumTopic, NewForumPost, NewForumThread,
 };
+use conclave_common::group_dm::{
+    self, GroupId, GroupKey, GroupMessageRef, GroupPayload, MAX_GROUP_MEMBERS,
+};
 use conclave_common::net::tcp::{DefaultEncryptedStream, EncryptedWrite, SigningKey, VerifyingKey};
 use conclave_common::poll::{NewPoll, Poll, PollVote};
 use conclave_common::reaction::{ReactionTally, normalize_emoji, tally_reactions};
 use conclave_common::server::{
-    ChatEvent, ChatTopic, ChatroomInfo, ClientMessagesEncrypted, ConnectedUser, ServerInformation,
-    ServerMessagesEncrypted, UserDetails,
+    ChatEvent, ChatTopic, ChatroomInfo, ClientMessagesEncrypted, ConnectedUser, GroupKeyDelivery,
+    GroupMember, ServerInformation, ServerMessagesEncrypted, UserDetails,
 };
 
 use std::collections::{HashMap, VecDeque};
@@ -200,6 +203,130 @@ impl DmMessage {
                 .iter()
                 .map(|r| (r.emoji.clone(), peer.to_string(), r.mine)),
         )
+    }
+}
+
+/// One entry in a group conversation.
+#[derive(Clone, Debug)]
+pub struct GroupLine {
+    /// Local time the entry was added.
+    pub time: ZonedDateTime,
+
+    /// Connection id of whoever wrote it (this client's own, for what it sent),
+    /// or `None` for this client's own notices about the conversation.
+    pub author: Option<u16>,
+
+    /// The author's display name; empty for a notice.
+    pub author_name: String,
+
+    /// The number the author gave the message, which a reaction names. `None`
+    /// for entries nobody can react to: notices and file transfers.
+    pub id: Option<u32>,
+
+    /// What the entry holds: a message, a file transfer, or a notice.
+    pub body: DmBody,
+
+    /// Reactions to this message, in the order they arrived.
+    pub reactions: Vec<ChatReaction>,
+}
+
+impl GroupLine {
+    /// A note from this client about the conversation.
+    fn notice(text: impl Into<String>) -> Self {
+        Self {
+            time: ZonedDateTime::now(),
+            author: None,
+            author_name: String::new(),
+            id: None,
+            body: DmBody::Notice(text.into()),
+            reactions: Vec::new(),
+        }
+    }
+
+    /// Something a member said, numbered by them so a reaction can name it.
+    fn said(author: u16, author_name: String, id: u32, text: String) -> Self {
+        Self {
+            time: ZonedDateTime::now(),
+            author: Some(author),
+            author_name,
+            id: Some(id),
+            body: DmBody::Text(text),
+            reactions: Vec::new(),
+        }
+    }
+
+    /// A file transfer shared in the conversation, by `author`.
+    fn file(author: Option<u16>, author_name: String, key: u64) -> Self {
+        Self {
+            time: ZonedDateTime::now(),
+            author,
+            author_name,
+            id: None,
+            body: DmBody::File(key),
+            reactions: Vec::new(),
+        }
+    }
+
+    /// The message's reactions counted per emoji, with `mine` set for the
+    /// reactions belonging to connection `me`.
+    #[must_use]
+    pub fn reaction_tallies(&self, me: Option<u16>) -> Vec<ReactionTally> {
+        tally_reactions(
+            self.reactions
+                .iter()
+                .map(|r| (r.emoji.clone(), r.display_name.clone(), Some(r.user) == me)),
+        )
+    }
+}
+
+/// A group conversation this client is in. Like one-to-one conversations, it is
+/// kept only while the connection is open.
+#[derive(Clone, Debug)]
+pub struct GroupConversation {
+    /// The group's id.
+    pub id: GroupId,
+
+    /// The key every member holds.
+    key: GroupKey,
+
+    /// The name members have given the conversation, if any. Shared only among
+    /// members, end-to-end encrypted like everything else in it.
+    pub name: Option<String>,
+
+    /// Members, in the order they joined, as the server last reported them.
+    pub members: Vec<GroupMember>,
+
+    /// Everything said and shared, in order.
+    pub lines: Vec<GroupLine>,
+}
+
+impl GroupConversation {
+    /// What to call the conversation: its name, or its members' names if it has
+    /// none.
+    #[must_use]
+    pub fn title(&self) -> String {
+        self.name.clone().unwrap_or_else(|| {
+            self.members
+                .iter()
+                .map(|m| m.display_name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+    }
+
+    /// A member's display name, or a placeholder for someone no longer in it.
+    #[must_use]
+    pub fn member_name(&self, id: u16) -> String {
+        self.members
+            .iter()
+            .find(|m| m.id == id)
+            .map_or_else(|| format!("#{id}"), |m| m.display_name.clone())
+    }
+
+    /// Whether a connection is a member.
+    #[must_use]
+    pub fn has_member(&self, id: u16) -> bool {
+        self.members.iter().any(|m| m.id == id)
     }
 }
 
@@ -431,6 +558,13 @@ pub struct ConclaveConnection {
     /// Administrator broadcasts not yet dismissed, oldest first.
     pub(crate) broadcasts: Arc<std::sync::RwLock<VecDeque<Broadcast>>>,
 
+    /// Group conversations this client is in, keyed by group id.
+    pub(crate) groups: Arc<std::sync::RwLock<HashMap<GroupId, GroupConversation>>>,
+
+    /// Groups whose new activity should surface a window if one is not already
+    /// open; drained by the GUI each frame.
+    pub(crate) group_open_requests: Arc<std::sync::RwLock<Vec<GroupId>>>,
+
     /// File transfers with other users, keyed by [`transfer_key`]. Holds only
     /// each transfer's metadata: the bytes are streamed to or from disk.
     pub(crate) transfers: Arc<std::sync::RwLock<HashMap<u64, FileTransfer>>>,
@@ -511,6 +645,8 @@ impl ConclaveConnection {
             dms: Arc::new(std::sync::RwLock::new(HashMap::new())),
             dm_open_requests: Arc::new(std::sync::RwLock::new(Vec::new())),
             broadcasts: Arc::new(std::sync::RwLock::new(VecDeque::new())),
+            groups: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            group_open_requests: Arc::new(std::sync::RwLock::new(Vec::new())),
             transfers: Arc::new(std::sync::RwLock::new(HashMap::new())),
             incoming_files: Arc::new(std::sync::RwLock::new(HashMap::new())),
             next_transfer_id: Arc::new(AtomicU32::new(0)),
@@ -775,8 +911,25 @@ impl ConclaveConnection {
                         transfer,
                         size,
                         name,
+                        group,
                     } => {
-                        conn_clone.apply_file_offer(from, transfer, size, &name);
+                        conn_clone.apply_file_offer(from, transfer, size, &name, group);
+                    }
+                    ClientMessagesEncrypted::GroupInvited { group, from, key } => {
+                        conn_clone.apply_group_invite(group, from, &key);
+                    }
+                    ClientMessagesEncrypted::GroupMembers { group, members } => {
+                        conn_clone.apply_group_members(group, members);
+                    }
+                    ClientMessagesEncrypted::GroupMessageReceived {
+                        group,
+                        from,
+                        payload,
+                    } => {
+                        conn_clone.apply_group_message(group, from, &payload);
+                    }
+                    ClientMessagesEncrypted::GroupFailed { group, reason } => {
+                        conn_clone.push_group_line(group, GroupLine::notice(reason));
                     }
                     ClientMessagesEncrypted::DirectFileAnswered {
                         from,
@@ -1345,6 +1498,480 @@ impl ConclaveConnection {
         self.send_request(&request.to_vec()).await
     }
 
+    // ── Group conversations ───────────────────────────────────────────────
+
+    /// A snapshot of one group conversation this client is in.
+    #[must_use]
+    pub fn group(&self, group: GroupId) -> Option<GroupConversation> {
+        self.groups
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&group)
+            .cloned()
+    }
+
+    /// Snapshots of every group conversation this client is in.
+    #[must_use]
+    pub fn groups(&self) -> Vec<GroupConversation> {
+        let mut groups: Vec<GroupConversation> = self
+            .groups
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        groups.sort_by_key(|g| g.id);
+        groups
+    }
+
+    /// Drain the groups whose new activity should open a window. Empty once
+    /// consumed, so manually closing a window is not immediately undone.
+    #[must_use]
+    pub fn take_group_open_requests(&self) -> Vec<GroupId> {
+        std::mem::take(
+            &mut *self
+                .group_open_requests
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Append an entry to a group conversation, if this client is still in it.
+    fn push_group_line(&self, group: GroupId, line: GroupLine) {
+        if let Some(conversation) = self
+            .groups
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&group)
+        {
+            conversation.lines.push(line);
+        }
+    }
+
+    /// A group's key, if this client is in it.
+    fn group_key(&self, group: GroupId) -> Option<GroupKey> {
+        self.groups
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&group)
+            .map(|g| g.key.clone())
+    }
+
+    /// Seal a group's key and current name for each of `peers`, with the key
+    /// shared with each.
+    fn group_key_deliveries(
+        &self,
+        group: GroupId,
+        key: &GroupKey,
+        name: Option<&str>,
+        peers: &[u16],
+    ) -> Result<Vec<GroupKeyDelivery>> {
+        peers
+            .iter()
+            .map(|&peer| {
+                let shared = self.peer_shared_key(peer).ok_or_else(|| {
+                    anyhow!("A user you invited is no longer connected, so the group's key cannot be encrypted to them")
+                })?;
+                Ok(GroupKeyDelivery {
+                    to: peer,
+                    key: group_dm::seal_key(&shared, group, key, name),
+                })
+            })
+            .collect()
+    }
+
+    /// Start a group conversation with `peers`, optionally named, generating its
+    /// key and sending it to each of them sealed with the key shared one-to-one.
+    /// Returns the new group's id; the conversation is available at once from
+    /// [`Self::group`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if nobody else was named, too many were, a named user has left, the
+    /// name is too long, this client isn't on the user list yet, or on a network
+    /// error.
+    pub async fn create_group(&self, peers: &[u16], name: Option<&str>) -> Result<GroupId> {
+        let name = match name {
+            Some(name) => group_dm::normalize_group_name(name)?,
+            None => None,
+        };
+        let me = self
+            .my_connection_id()
+            .ok_or_else(|| anyhow!("Not on the user list yet"))?;
+        let mut peers: Vec<u16> = peers.iter().copied().filter(|&p| p != me).collect();
+        peers.sort_unstable();
+        peers.dedup();
+        if peers.is_empty() {
+            return Err(anyhow!("A group conversation needs someone else in it"));
+        }
+        if peers.len() + 1 > MAX_GROUP_MEMBERS {
+            return Err(anyhow!(
+                "A group conversation can have at most {MAX_GROUP_MEMBERS} members"
+            ));
+        }
+
+        let group = group_dm::new_group_id();
+        let key = GroupKey::generate();
+        let invites = self.group_key_deliveries(group, &key, name.as_deref(), &peers)?;
+        self.groups
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                group,
+                GroupConversation {
+                    id: group,
+                    key,
+                    name,
+                    members: vec![GroupMember {
+                        id: me,
+                        display_name: self.display_name(),
+                    }],
+                    lines: vec![GroupLine::notice("You started this conversation")],
+                },
+            );
+        self.request_open(me, Some(group));
+        self.send_request(&ServerMessagesEncrypted::GroupCreate { group, invites }.to_vec())
+            .await?;
+        Ok(group)
+    }
+
+    /// Add users to a group conversation, sending each the group's key sealed
+    /// with the key shared one-to-one. The key is not changed: there is no
+    /// history kept for a newcomer to read.
+    ///
+    /// # Errors
+    ///
+    /// Fails if this client isn't in the group, a named user has left, or on a
+    /// network error.
+    pub async fn invite_to_group(&self, group: GroupId, peers: &[u16]) -> Result<()> {
+        let conversation = self
+            .group(group)
+            .ok_or_else(|| anyhow!("You are not in that group conversation"))?;
+        let mut peers: Vec<u16> = peers
+            .iter()
+            .copied()
+            .filter(|&p| !conversation.has_member(p))
+            .collect();
+        peers.sort_unstable();
+        peers.dedup();
+        if peers.is_empty() {
+            return Ok(());
+        }
+        let invites = self.group_key_deliveries(
+            group,
+            &conversation.key,
+            conversation.name.as_deref(),
+            &peers,
+        )?;
+        self.send_request(&ServerMessagesEncrypted::GroupInvite { group, invites }.to_vec())
+            .await
+    }
+
+    /// Give a group conversation a new name, or remove its name with `None` (or
+    /// a blank one). Any member may; the change is sent to the others
+    /// end-to-end encrypted and signed like a message.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the name is too long, this client isn't in the group, or on a
+    /// network error.
+    pub async fn rename_group(&self, group: GroupId, name: Option<&str>) -> Result<()> {
+        let name = match name {
+            Some(name) => group_dm::normalize_group_name(name)?,
+            None => None,
+        };
+        let key = self
+            .group_key(group)
+            .ok_or_else(|| anyhow!("You are not in that group conversation"))?;
+        self.apply_group_rename(group, "You", name.clone());
+        self.send_group_payload(group, &key, &GroupPayload::Rename { name })
+            .await
+    }
+
+    /// Take a new name for a group, noting who changed it.
+    fn apply_group_rename(&self, group: GroupId, by: &str, name: Option<String>) {
+        let mut groups = self
+            .groups
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(conversation) = groups.get_mut(&group) else {
+            return;
+        };
+        if conversation.name == name {
+            return;
+        }
+        let notice = match &name {
+            Some(name) => format!("{by} renamed the conversation to “{name}”"),
+            None => format!("{by} removed the conversation's name"),
+        };
+        conversation.name = name;
+        conversation.lines.push(GroupLine::notice(notice));
+    }
+
+    /// Leave a group conversation, forgetting it and its key.
+    ///
+    /// # Errors
+    ///
+    /// Network errors are possible.
+    pub async fn leave_group(&self, group: GroupId) -> Result<()> {
+        self.groups
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&group);
+        self.send_request(&ServerMessagesEncrypted::GroupLeave { group }.to_vec())
+            .await
+    }
+
+    /// Sign, seal and send a payload to a group conversation's other members.
+    async fn send_group_payload(
+        &self,
+        group: GroupId,
+        key: &GroupKey,
+        payload: &GroupPayload,
+    ) -> Result<()> {
+        let payload = group_dm::seal(key, group, &self.signing_key, payload);
+        self.send_request(&ServerMessagesEncrypted::GroupMessage { group, payload }.to_vec())
+            .await
+    }
+
+    /// Send a message to a group conversation, end-to-end encrypted with the
+    /// group's key and signed with this user's identity key.
+    ///
+    /// # Errors
+    ///
+    /// Fails if this client isn't in the group or isn't on the user list yet, or
+    /// on a network error.
+    pub async fn send_group_message(&self, group: GroupId, message: String) -> Result<()> {
+        let key = self
+            .group_key(group)
+            .ok_or_else(|| anyhow!("You are not in that group conversation"))?;
+        let me = self
+            .my_connection_id()
+            .ok_or_else(|| anyhow!("Not on the user list yet"))?;
+        // Numbered so a reaction can name it, and shown at once.
+        let id = self.next_dm_id.fetch_add(1, Ordering::Relaxed);
+        self.push_group_line(
+            group,
+            GroupLine::said(me, self.display_name(), id, message.clone()),
+        );
+        self.send_group_payload(group, &key, &GroupPayload::Text { id, text: message })
+            .await
+    }
+
+    /// Put an emoji on a message in a group conversation, or take it back.
+    /// `author` and `message` name the message as its [`GroupLine`] holds them.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `emoji` is not one emoji, this client isn't in the group or on
+    /// the user list yet, or on a network error.
+    pub async fn react_group(
+        &self,
+        group: GroupId,
+        author: u16,
+        message: u32,
+        emoji: &str,
+        add: bool,
+    ) -> Result<()> {
+        let emoji = normalize_emoji(emoji)?;
+        let key = self
+            .group_key(group)
+            .ok_or_else(|| anyhow!("You are not in that group conversation"))?;
+        let me = self
+            .my_connection_id()
+            .ok_or_else(|| anyhow!("Not on the user list yet"))?;
+        let target = GroupMessageRef {
+            author,
+            id: message,
+        };
+        self.apply_group_reaction(group, target, me, self.display_name(), emoji.clone(), add);
+        self.send_group_payload(group, &key, &GroupPayload::Reaction { target, emoji, add })
+            .await
+    }
+
+    /// Share a local file in a group conversation: each other member is offered
+    /// it separately, one-to-one, and can accept or decline it on their own.
+    ///
+    /// # Errors
+    ///
+    /// Fails if this client isn't in the group or nobody else is, or if the file
+    /// couldn't be offered to anyone. Offers that fail for some members only are
+    /// noted in the conversation.
+    pub async fn offer_group_file(&self, group: GroupId, path: &Path) -> Result<()> {
+        let conversation = self
+            .group(group)
+            .ok_or_else(|| anyhow!("You are not in that group conversation"))?;
+        let me = self.my_connection_id();
+        let peers: Vec<u16> = conversation
+            .members
+            .iter()
+            .map(|m| m.id)
+            .filter(|&id| Some(id) != me)
+            .collect();
+        if peers.is_empty() {
+            return Err(anyhow!("Nobody else is in this conversation"));
+        }
+        let mut offered = false;
+        let mut last_error = None;
+        for peer in peers {
+            match self.offer_file_in(peer, path, Some(group)).await {
+                Ok(()) => offered = true,
+                Err(e) => last_error = Some(e),
+            }
+        }
+        match (offered, last_error) {
+            (false, Some(e)) => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// Join a group conversation another member added this user to, opening
+    /// the key they sent with the key shared with them. A key that doesn't open
+    /// means this client can't take part, so it leaves straight away.
+    fn apply_group_invite(&self, group: GroupId, from: u16, sealed: &[u8]) {
+        let Some(grant) = self
+            .peer_shared_key(from)
+            .and_then(|shared| group_dm::open_key(&shared, group, sealed).ok())
+        else {
+            tracing::warn!("Leaving group {group}: its key was not encrypted to this user");
+            let conn = self.clone();
+            tokio::spawn(async move {
+                let _ = conn
+                    .send_request(&ServerMessagesEncrypted::GroupLeave { group }.to_vec())
+                    .await;
+            });
+            return;
+        };
+        let inviter = self
+            .get_connected_users()
+            .into_iter()
+            .find(|u| u.id == from)
+            .map_or_else(|| format!("#{from}"), |u| u.display_name);
+        self.groups
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(group)
+            .or_insert_with(|| GroupConversation {
+                id: group,
+                key: grant.key.clone(),
+                name: grant.name.clone(),
+                // Filled in by the membership update that follows.
+                members: Vec::new(),
+                lines: vec![GroupLine::notice(format!(
+                    "{inviter} added you to this conversation"
+                ))],
+            });
+        self.request_open(from, Some(group));
+    }
+
+    /// Take a new membership list for a group, noting who came and went.
+    fn apply_group_members(&self, group: GroupId, members: Vec<GroupMember>) {
+        let mut groups = self
+            .groups
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(conversation) = groups.get_mut(&group) else {
+            return;
+        };
+        // The first list just fills in who was already here.
+        if !conversation.members.is_empty() || conversation.lines.len() > 1 {
+            for member in &members {
+                if !conversation.has_member(member.id) {
+                    conversation
+                        .lines
+                        .push(GroupLine::notice(format!("{} joined", member.display_name)));
+                }
+            }
+            for member in &conversation.members {
+                if !members.iter().any(|m| m.id == member.id) {
+                    conversation
+                        .lines
+                        .push(GroupLine::notice(format!("{} left", member.display_name)));
+                }
+            }
+        }
+        conversation.members = members;
+    }
+
+    /// Record a message or reaction relayed from another member, opening it with
+    /// the group's key and checking it was signed by the member the server says
+    /// sent it.
+    fn apply_group_message(&self, group: GroupId, from: u16, sealed: &[u8]) {
+        let Some(conversation) = self.group(group) else {
+            return;
+        };
+        let name = conversation.member_name(from);
+        let opened = self
+            .peer_verifying_key(from)
+            .ok_or_else(|| anyhow!("unknown sender"))
+            .and_then(|sender| group_dm::open(&conversation.key, group, &sender, sealed));
+        match opened {
+            Ok(GroupPayload::Text { id, text }) => {
+                self.push_group_line(group, GroupLine::said(from, name, id, text));
+                self.request_open(from, Some(group));
+            }
+            Ok(GroupPayload::Reaction { target, emoji, add }) => {
+                self.apply_group_reaction(group, target, from, name, emoji, add);
+            }
+            // Held to the same limits as a name typed here, whoever sent it.
+            Ok(GroupPayload::Rename { name: new_name }) => {
+                match new_name
+                    .as_deref()
+                    .map_or(Ok(None), group_dm::normalize_group_name)
+                {
+                    Ok(new_name) => self.apply_group_rename(group, &name, new_name),
+                    Err(e) => tracing::warn!("Ignoring a group rename from {from}: {e}"),
+                }
+            }
+            Err(e) => {
+                tracing::warn!("Unreadable group message from {from}: {e}");
+                self.push_group_line(
+                    group,
+                    GroupLine::notice(format!("[a message from {name} could not be verified]")),
+                );
+            }
+        }
+    }
+
+    /// Add or remove one member's emoji on a message in a group conversation.
+    fn apply_group_reaction(
+        &self,
+        group: GroupId,
+        target: GroupMessageRef,
+        reactor: u16,
+        reactor_name: String,
+        emoji: String,
+        add: bool,
+    ) {
+        let mut groups = self
+            .groups
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(line) = groups.get_mut(&group).and_then(|conversation| {
+            conversation
+                .lines
+                .iter_mut()
+                .find(|l| l.author == Some(target.author) && l.id == Some(target.id))
+        }) else {
+            return;
+        };
+        let existing = line
+            .reactions
+            .iter()
+            .position(|r| r.emoji == emoji && r.user == reactor);
+        match (add, existing) {
+            (true, None) => line.reactions.push(ChatReaction {
+                emoji,
+                user: reactor,
+                display_name: reactor_name,
+            }),
+            (false, Some(i)) => {
+                line.reactions.remove(i);
+            }
+            (true, Some(_)) | (false, None) => {}
+        }
+    }
+
     /// A snapshot of one file transfer, if it is still known.
     #[must_use]
     pub fn file_transfer(&self, key: u64) -> Option<FileTransfer> {
@@ -1413,20 +2040,26 @@ impl ConclaveConnection {
     /// name does not decrypt is not something this client can receive, so it is
     /// declined rather than shown with an undecipherable name and a body nobody
     /// could read.
-    fn apply_file_offer(&self, peer: u16, id: u32, size: u64, name: &[u8]) {
+    fn apply_file_offer(&self, peer: u16, id: u32, size: u64, name: &[u8], group: Option<GroupId>) {
+        // Shown in the group only if this client agrees both are in it; any
+        // other offer is shown one-to-one, which is what the transfer is.
+        let group = group.filter(|&group| {
+            self.groups
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&group)
+                .is_some_and(|g| g.has_member(peer))
+        });
         let Some(name) = self
             .peer_shared_key(peer)
             .and_then(|key| dm::decrypt(&key, name).ok())
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         else {
-            self.push_dm(
+            self.record_notice(
                 peer,
-                DmMessage::entry(
-                    false,
-                    DmBody::Notice(
-                        "Declined a file that was not encrypted to this user".to_string(),
-                    ),
-                ),
+                group,
+                false,
+                "Declined a file that was not encrypted to this user".to_string(),
             );
             self.spawn_file_decline(peer, id);
             return;
@@ -1452,13 +2085,53 @@ impl ConclaveConnection {
                     path: None,
                 },
             );
-        self.push_dm(peer, DmMessage::entry(false, DmBody::File(key)));
+        self.record_file(peer, group, false, key);
         // An offer needs an answer, so surface the conversation the same way an
         // inbound message does.
-        self.dm_open_requests
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(peer);
+        self.request_open(peer, group);
+    }
+
+    /// Note something about a transfer with `peer` in the conversation it
+    /// belongs to: `group`'s, or the one-to-one one.
+    fn record_notice(&self, peer: u16, group: Option<GroupId>, from_me: bool, text: String) {
+        match group {
+            Some(group) => self.push_group_line(group, GroupLine::notice(text)),
+            None => self.push_dm(peer, DmMessage::entry(from_me, DmBody::Notice(text))),
+        }
+    }
+
+    /// Show a transfer with `peer` in the conversation it belongs to: `group`'s,
+    /// or the one-to-one one.
+    fn record_file(&self, peer: u16, group: Option<GroupId>, outgoing: bool, key: u64) {
+        let Some(group) = group else {
+            self.push_dm(peer, DmMessage::entry(outgoing, DmBody::File(key)));
+            return;
+        };
+        let (author, author_name) = if outgoing {
+            (self.my_connection_id(), self.display_name())
+        } else {
+            let name = self
+                .group(group)
+                .map_or_else(|| format!("#{peer}"), |g| g.member_name(peer));
+            (Some(peer), name)
+        };
+        self.push_group_line(group, GroupLine::file(author, author_name, key));
+    }
+
+    /// Ask the GUI to surface a conversation: `group`'s, or the one with `peer`.
+    fn request_open(&self, peer: u16, group: Option<GroupId>) {
+        match group {
+            Some(group) => self
+                .group_open_requests
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(group),
+            None => self
+                .dm_open_requests
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(peer),
+        }
     }
 
     /// Apply the recipient's answer to a file this client offered, starting the
@@ -1583,13 +2256,20 @@ impl ConclaveConnection {
     ///
     /// Fails if the file cannot be read, or on a network error.
     pub async fn offer_file(&self, peer: u16, path: &Path) -> Result<()> {
+        self.offer_file_in(peer, path, None).await
+    }
+
+    /// Offer a local file to `peer`, shown in `group`'s conversation when it is
+    /// shared there rather than one-to-one. The transfer itself is one-to-one
+    /// and encrypted to `peer` either way.
+    async fn offer_file_in(&self, peer: u16, path: &Path, group: Option<GroupId>) -> Result<()> {
         // A file is only ever sent end-to-end encrypted. Once the peer has left
         // there is no key to encrypt to, so the offer is refused here rather
         // than falling back to handing the file to the server.
         let Some(shared) = self.peer_shared_key(peer) else {
             let reason = "That user is no longer connected, so a file cannot be encrypted to them"
                 .to_string();
-            self.push_dm(peer, DmMessage::entry(true, DmBody::Notice(reason.clone())));
+            self.record_notice(peer, group, true, reason.clone());
             return Err(anyhow!(reason));
         };
 
@@ -1599,7 +2279,7 @@ impl ConclaveConnection {
                 // Nothing was offered, so there is no transfer to show as
                 // failed: say so in the conversation instead.
                 let reason = format!("Cannot read {}: {e}", path.display());
-                self.push_dm(peer, DmMessage::entry(true, DmBody::Notice(reason.clone())));
+                self.record_notice(peer, group, true, reason.clone());
                 return Err(anyhow!(reason));
             }
         };
@@ -1628,7 +2308,7 @@ impl ConclaveConnection {
                     path: Some(path.to_path_buf()),
                 },
             );
-        self.push_dm(peer, DmMessage::entry(true, DmBody::File(key)));
+        self.record_file(peer, group, true, key);
 
         let sent = self
             .send_request(
@@ -1637,6 +2317,7 @@ impl ConclaveConnection {
                     transfer: id,
                     size,
                     name: name_payload,
+                    group,
                 }
                 .to_vec(),
             )

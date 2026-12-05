@@ -27,7 +27,7 @@ ml-dsa = { workspace = true, features = ["alloc", "getrandom", "zeroize"] }
 ml-kem = { workspace = true, features = ["alloc", "getrandom", "zeroize"] }
 percent-encoding = { workspace = true, features = ["std"] }
 postcard = { workspace = true, features = ["alloc", "use-std"] }
-zeroize = { workspace = true, features = ["aarch64", "derive", "serde"] }
+zeroize = { workspace = true, features = ["aarch64", "alloc", "derive", "serde"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tracing-journald = { workspace = true }

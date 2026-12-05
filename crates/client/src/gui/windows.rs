@@ -185,6 +185,8 @@ pub struct Windows {
     pub chats: WindowSet<(String, u16)>,
     /// Direct messages, keyed by (server key, peer connection id)
     pub dms: WindowSet<(String, u16)>,
+    /// Group conversations, keyed by (server key, group id)
+    pub groups: WindowSet<(String, conclave_common::group_dm::GroupId)>,
     /// Per-server file browsers, keyed by server key
     pub files: WindowSet<String>,
     /// Per-server forums, keyed by server key
