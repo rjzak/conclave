@@ -22,7 +22,7 @@ pub mod conn;
 
 use crate::config::{BookmarkEntry, ClientConfig, KnownHost};
 use crate::conn::ConclaveConnection;
-use conclave_common::net::{DefaultEncryptedStream, EncryptedStream};
+use conclave_common::net::tcp::{DefaultEncryptedStream, EncryptedStream};
 use conclave_common::server::{
     AuthRequest, ClientMessagesEncrypted, ServerInformation, ServerMessagesEncrypted,
     UserAuthentication, VerifyingKey, unencrypted,

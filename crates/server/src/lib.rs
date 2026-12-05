@@ -19,8 +19,9 @@ use conclave_common::forum::{
     ForumPost, ForumSignature, ForumThreadInfo, ForumTopic, NewForumPost, NewForumThread,
 };
 use conclave_common::group::GroupTag;
-use conclave_common::net::{
-    DEFAULT_REKEY_INTERVAL, DefaultEncryptedStream, EncryptedRead, EncryptedWrite, random_keypair,
+use conclave_common::net::DEFAULT_REKEY_INTERVAL;
+use conclave_common::net::tcp::{
+    DefaultEncryptedStream, EncryptedRead, EncryptedWrite, random_keypair,
 };
 use conclave_common::poll::{NewPoll, Poll, PollOption, PollVote};
 use conclave_common::reaction::{
@@ -1381,7 +1382,7 @@ impl State {
         &self,
         path: &str,
         user: &ConnectedUser,
-        write: &Arc<RwLock<EncryptedWrite<DEFAULT_REKEY_INTERVAL>>>,
+        write: &Arc<RwLock<EncryptedWrite<{ DEFAULT_REKEY_INTERVAL }>>>,
         addr: &SocketAddr,
     ) {
         use conclave_common::files::FilePermission;
@@ -2338,8 +2339,8 @@ impl State {
     #[allow(clippy::too_many_lines)]
     async fn handle_client(
         &self,
-        mut read: EncryptedRead<DEFAULT_REKEY_INTERVAL>,
-        write: Arc<RwLock<EncryptedWrite<DEFAULT_REKEY_INTERVAL>>>,
+        mut read: EncryptedRead<{ DEFAULT_REKEY_INTERVAL }>,
+        write: Arc<RwLock<EncryptedWrite<{ DEFAULT_REKEY_INTERVAL }>>>,
         addr: Arc<SocketAddr>,
         user: Arc<ConnectedUser>,
         cancel: Arc<Notify>,
@@ -2776,7 +2777,7 @@ impl State {
     async fn handle_admin(
         &self,
         msg: ServerAdminMessagesEncrypted,
-        write: &Arc<RwLock<EncryptedWrite<DEFAULT_REKEY_INTERVAL>>>,
+        write: &Arc<RwLock<EncryptedWrite<{ DEFAULT_REKEY_INTERVAL }>>>,
         addr: &SocketAddr,
     ) {
         let ok = ClientAdminMessagesEncrypted::ActionOk;
@@ -5354,7 +5355,7 @@ fn finalize_upload(mut upload: Upload) -> Result<()> {
 }
 
 async fn reply(
-    write: &Arc<RwLock<EncryptedWrite<DEFAULT_REKEY_INTERVAL>>>,
+    write: &Arc<RwLock<EncryptedWrite<{ DEFAULT_REKEY_INTERVAL }>>>,
     addr: &SocketAddr,
     msg: &ClientMessagesEncrypted,
 ) {
@@ -5524,7 +5525,7 @@ mod tests {
     // https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#assert_is_empty
     #![allow(clippy::assert_is_empty)]
 
-    use conclave_common::net::random_keypair;
+    use conclave_common::net::tcp::random_keypair;
     use conclave_common::tracker::TrackerProtocol::AdvertiseServer;
     use conclave_common::tracker::{Advertise, TrackerProtocol};
 

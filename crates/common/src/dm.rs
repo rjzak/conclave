@@ -21,7 +21,7 @@ use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
 
-use crate::net::{SigningKey, VerifyingKey};
+use crate::net::tcp::{SigningKey, VerifyingKey};
 
 /// HKDF info string, domain-separating the derived key to this use.
 const DM_INFO: &[u8] = b"conclave-direct-message";
@@ -173,7 +173,7 @@ impl DmPayload {
 #[cfg(test)]
 mod tests {
     use super::{decrypt, encrypt, fingerprint, shared_key};
-    use crate::net::random_keypair;
+    use crate::net::tcp::random_keypair;
 
     #[test]
     fn both_sides_derive_the_same_key() {

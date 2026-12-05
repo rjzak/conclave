@@ -403,7 +403,7 @@ async fn direct_file_transfer() {
 /// someone nobody could write to in confidence.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn identity_key_required_to_join() {
-    use conclave_common::net::{DefaultEncryptedStream, EncryptedStream};
+    use conclave_common::net::tcp::{DefaultEncryptedStream, EncryptedStream};
     use conclave_common::server::{
         AuthRequest, ClientMessagesEncrypted, ServerError, ServerMessagesEncrypted, unencrypted,
     };

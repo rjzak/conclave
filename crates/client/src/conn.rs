@@ -5,7 +5,7 @@ use conclave_common::files::{DirAcl, FileEntry, ShareInfo};
 use conclave_common::forum::{
     ForumPost, ForumSignature, ForumThreadInfo, ForumTopic, NewForumPost, NewForumThread,
 };
-use conclave_common::net::{DefaultEncryptedStream, EncryptedWrite, SigningKey, VerifyingKey};
+use conclave_common::net::tcp::{DefaultEncryptedStream, EncryptedWrite, SigningKey, VerifyingKey};
 use conclave_common::poll::{NewPoll, Poll, PollVote};
 use conclave_common::reaction::{ReactionTally, normalize_emoji, tally_reactions};
 use conclave_common::server::{

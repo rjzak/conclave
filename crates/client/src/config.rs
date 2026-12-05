@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use conclave_common::net::{SigningKey, random_keypair};
+use conclave_common::net::tcp::{SigningKey, random_keypair};
 use conclave_common::server::VerifyingKey;
 use conclave_common::tracker::TrackerWithKey;
 

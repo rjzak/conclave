@@ -16,7 +16,7 @@
 //! and the same anonymous tally could be asked somewhere else later.
 
 use crate::group::GroupTag;
-use crate::net::{SigningKey, VerifyingKey};
+use crate::net::tcp::{SigningKey, VerifyingKey};
 use crate::poll::NewPoll;
 use crate::reaction::ReactionTally;
 

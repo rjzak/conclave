@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Encrypted TCP socket negotiated using ML-KEM
+
+use super::{DEFAULT_REKEY_INTERVAL, VERSION};
 use crate::pqc::{
     Decapsulate, Encapsulate, Kem, KeyExport, ML_KEM_CIPHERTEXT_BYTES, ML_KEM_PUBLIC_KEY_BYTES,
     MlKem, MlKemCiphertext, MlKemPublicKey,
@@ -23,12 +26,6 @@ use tokio::{
     net::TcpStream,
 };
 use zeroize::ZeroizeOnDrop;
-
-/// Default rekey interval (in messages)
-pub const DEFAULT_REKEY_INTERVAL: u16 = 1000;
-
-/// Protocol version
-const VERSION: u8 = 1;
 
 /// Indicates that the client provided a key during the handshake
 const USE_CLIENT_KEY: u8 = 1;
