@@ -56,6 +56,22 @@ enum AdminActions {
     /// Reset the admin password
     ResetAdminPassword,
 
+    /// Request to see how many users are currently connected
+    #[cfg(unix)]
+    CurrentUsers,
+
+    /// List the trackers used by this server
+    #[cfg(unix)]
+    ListTrackers,
+
+    /// Allow anonymous users to connect
+    #[cfg(unix)]
+    EnableAnonymous,
+
+    /// Disallow anonymous users from connecting
+    #[cfg(unix)]
+    DisableAnonymous,
+
     /// Send a broadcast message to everyone connected to the running server
     #[cfg(unix)]
     Broadcast {
@@ -91,26 +107,34 @@ impl Default for Run {
 }
 
 async fn common_main(args: Args) -> Result<State> {
+    #[cfg(unix)]
+    use conclave_server::ipc;
+
     let run = match args {
         Args::Admin(admin) => {
+            #[cfg(unix)]
+            let mut request = None;
+
             match &admin.action {
                 #[cfg(unix)]
                 AdminActions::Broadcast { message } => {
-                    let directory = admin.db.parent().unwrap_or(std::path::Path::new(""));
-                    let path = conclave_server::ipc::socket_path(directory);
-                    let sender =
-                        conclave_server::ipc::LocalInstanceIpcSender::connect(&path).await?;
-                    match sender
-                        .request(&conclave_server::ipc::IpcRequest::SendBroadcast(
-                            message.clone(),
-                        ))
-                        .await?
-                    {
-                        conclave_server::ipc::IpcResponse::BroadcastSent => {
-                            println!("Broadcast sent.");
-                        }
-                        conclave_server::ipc::IpcResponse::Error(e) => anyhow::bail!(e),
-                    }
+                    request = Some(ipc::IpcRequest::SendBroadcast(message.clone()));
+                }
+                #[cfg(unix)]
+                AdminActions::CurrentUsers => {
+                    request = Some(ipc::IpcRequest::GetNumberOfConnectedUsers);
+                }
+                #[cfg(unix)]
+                AdminActions::ListTrackers => {
+                    request = Some(ipc::IpcRequest::ListTrackers);
+                }
+                #[cfg(unix)]
+                AdminActions::EnableAnonymous => {
+                    request = Some(ipc::IpcRequest::EnableAnonymous);
+                }
+                #[cfg(unix)]
+                AdminActions::DisableAnonymous => {
+                    request = Some(ipc::IpcRequest::DisableAnonymous);
                 }
                 AdminActions::ResetAdminPassword => {
                     // The IP, ports, and mdns options don't matter as we won't start the server.
@@ -121,6 +145,31 @@ async fn common_main(args: Args) -> Result<State> {
                         .with_confirmation("Confirm password", "Passwords mismatch")
                         .interact()?;
                     state.reset_admin_password(&password).await?;
+                }
+            }
+
+            #[cfg(unix)]
+            if let Some(ipc_request) = request {
+                let directory = admin.db.parent().unwrap_or(std::path::Path::new(""));
+                let path = ipc::socket_path(directory);
+                let sender = ipc::LocalInstanceIpcSender::connect(&path).await?;
+                match sender.request(&ipc_request).await? {
+                    ipc::IpcResponse::BroadcastSent => {
+                        println!("Broadcast sent.");
+                    }
+                    ipc::IpcResponse::ConnectedUsers(users) => {
+                        println!("Connected users: {users}");
+                    }
+                    ipc::IpcResponse::TrackersList(trackers) => {
+                        println!("{} trackers", trackers.len());
+                        for tracker in trackers {
+                            println!("{tracker}");
+                        }
+                    }
+                    ipc::IpcResponse::OtherActionCompleted => {
+                        println!("Action completed.");
+                    }
+                    ipc::IpcResponse::Error(e) => anyhow::bail!(e),
                 }
             }
             std::process::exit(0);

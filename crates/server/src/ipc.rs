@@ -37,6 +37,18 @@ const IO_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum IpcRequest {
     /// Send a broadcast to connected users
     SendBroadcast(String),
+
+    /// Request the number of users currently connected
+    GetNumberOfConnectedUsers,
+
+    /// Disallow anonymous connections
+    DisableAnonymous,
+
+    /// Allow anonymous connections
+    EnableAnonymous,
+
+    /// List trackers in use
+    ListTrackers,
 }
 
 /// Response from a server as an IPC message
@@ -44,6 +56,15 @@ pub enum IpcRequest {
 pub enum IpcResponse {
     /// Confirmation that the broadcast request was received and a broadcast was sent
     BroadcastSent,
+
+    /// Number of connected users
+    ConnectedUsers(usize),
+
+    /// Trackers used by the server
+    TrackersList(Vec<String>),
+
+    /// Indicating that a request which didn't request information has been completed
+    OtherActionCompleted,
 
     /// An error message
     Error(String),
@@ -167,6 +188,32 @@ async fn handle(state: &State, mut stream: UnixStream) -> Result<()> {
             match state.send_broadcast(message, Timestamp::now(), true).await {
                 Ok(()) => IpcResponse::BroadcastSent,
                 Err(e) => IpcResponse::Error(e.to_string()),
+            }
+        }
+        IpcRequest::GetNumberOfConnectedUsers => {
+            IpcResponse::ConnectedUsers(state.connections.read().await.len())
+        }
+        IpcRequest::ListTrackers => {
+            let trackers = state
+                .list_trackers()
+                .await
+                .iter()
+                .map(|t| format!("{}:{}", t.host, t.port))
+                .collect();
+            IpcResponse::TrackersList(trackers)
+        }
+        IpcRequest::DisableAnonymous => {
+            if let Err(e) = state.anonymous_clients_enabled(false).await {
+                IpcResponse::Error(e.to_string())
+            } else {
+                IpcResponse::OtherActionCompleted
+            }
+        }
+        IpcRequest::EnableAnonymous => {
+            if let Err(e) = state.anonymous_clients_enabled(true).await {
+                IpcResponse::Error(e.to_string())
+            } else {
+                IpcResponse::OtherActionCompleted
             }
         }
     };
