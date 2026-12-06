@@ -10,6 +10,11 @@
 mod files;
 mod sqltime;
 
+/// Logic for inter-process communication, so a server binary may interact with a server
+/// process for some admin actions
+#[cfg(unix)]
+pub mod ipc;
+
 use crate::sqltime::DbTimestamp;
 use conclave_common::admin::server::{
     AdminForumTopic, AdminUser, Chatroom, ClientAdminMessagesEncrypted, CreateGroup, Group,
@@ -312,6 +317,15 @@ pub struct State {
     /// SQL Lite client
     sqlite: Client,
 
+    /// Directory holding the database; the IPC socket is created here.
+    #[cfg(unix)]
+    config_directory: PathBuf,
+
+    /// The IPC listener task, while running (see [`State::start_ipc`]). Shared so
+    /// any clone of the state can stop it.
+    #[cfg(unix)]
+    ipc_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+
     /// Trackers
     trackers: Arc<RwLock<Vec<TrackerWithKey>>>,
 
@@ -469,6 +483,13 @@ impl State {
         let (private_key, public_key) = random_keypair();
         let new_admin_password = Zeroizing::new(Uuid::new_v4().to_string());
 
+        #[cfg(unix)]
+        let sqlite_dir = sqlite_path
+            .as_ref()
+            .parent()
+            .ok_or_else(|| anyhow!("SQLite parent directory path error"))?
+            .to_path_buf();
+
         {
             let conn = Connection::open(&sqlite_path)?;
             let mut batch = Batch::new(&conn, SCHEMA);
@@ -521,7 +542,7 @@ impl State {
 
         let sqlite = ClientBuilder::new()
             .journal_mode(JournalMode::Wal)
-            .path(sqlite_path)
+            .path(&sqlite_path)
             .open_blocking()?;
 
         sqlite.conn_blocking(|c| {
@@ -540,6 +561,10 @@ impl State {
                 public_key,
                 private_key,
                 sqlite,
+                #[cfg(unix)]
+                config_directory: sqlite_dir,
+                #[cfg(unix)]
+                ipc_task: Arc::new(std::sync::Mutex::new(None)),
                 blocked_ips: Arc::new(RwLock::new(Vec::new())),
                 trackers: Arc::new(RwLock::new(Vec::new())),
                 advertising: Arc::new(RwLock::new(HashSet::new())),
@@ -602,6 +627,13 @@ impl State {
             sqlite_path.as_ref().is_file(),
             "Database path is not a file"
         );
+
+        #[cfg(unix)]
+        let sqlite_dir = sqlite_path
+            .as_ref()
+            .parent()
+            .ok_or_else(|| anyhow!("SQLite parent directory path error"))?
+            .to_path_buf();
 
         let (
             name,
@@ -741,6 +773,10 @@ impl State {
             public_key,
             private_key,
             sqlite,
+            #[cfg(unix)]
+            config_directory: sqlite_dir,
+            #[cfg(unix)]
+            ipc_task: Arc::new(std::sync::Mutex::new(None)),
             blocked_ips: Arc::new(RwLock::new(Vec::new())),
             trackers: Arc::new(RwLock::new(trackers)),
             advertising: Arc::new(RwLock::new(HashSet::new())),
@@ -5364,6 +5400,56 @@ impl State {
         service = service.enable_addr_auto();
 
         Ok(service)
+    }
+}
+
+/// Local admin requests over IPC (see [`ipc`]).
+#[cfg(unix)]
+impl State {
+    /// Path of the local IPC socket, in the same directory as the database.
+    #[must_use]
+    pub fn ipc_socket_path(&self) -> PathBuf {
+        ipc::socket_path(&self.config_directory)
+    }
+
+    /// Start answering local admin requests (such as `conclave-server admin
+    /// broadcast`) on [`Self::ipc_socket_path`]. Does nothing if already started.
+    ///
+    /// Call [`Self::stop_ipc`] on shutdown so the socket file is removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the socket can't be created, such as when another
+    /// server is already using it.
+    pub fn start_ipc(&self) -> Result<()> {
+        let mut task = self
+            .ipc_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if task.is_some() {
+            return Ok(());
+        }
+        let listener = ipc::IpcListener::bind(self.clone(), self.ipc_socket_path())?;
+        *task = Some(tokio::spawn(async move {
+            if let Err(e) = listener.run().await {
+                error!("IPC listener stopped: {e}");
+            }
+        }));
+        Ok(())
+    }
+
+    /// Stop the IPC listener and wait until it's gone, so its socket file has
+    /// been removed before the process exits.
+    pub async fn stop_ipc(&self) {
+        let task = self
+            .ipc_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
     }
 }
 

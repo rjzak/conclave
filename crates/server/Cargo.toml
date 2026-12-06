@@ -33,11 +33,12 @@ image = { workspace = true, features = ["png"], optional = true }
 ip_network = { workspace = true, features = ["serde"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 mdns-sd = { workspace = true }
+postcard = { workspace = true, features = ["alloc", "use-std"] }
 semver = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["alloc", "std"] }
 sysinfo = { workspace = true, features = ["disk", "network"] }
-tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml = { workspace = true, features = ["parse", "display", "serde"] }
 tracing = { workspace = true, features = ["attributes", "max_level_info", "std"] }
 tracing-subscriber = { workspace = true, features = ["fmt", "registry", "std"], optional = true }

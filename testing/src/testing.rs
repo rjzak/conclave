@@ -1981,6 +1981,93 @@ async fn an_admin_broadcast_reaches_everyone() {
     server_process.abort();
 }
 
+/// A second process on the server's machine can send a broadcast through the
+/// local IPC socket; it arrives marked as from the console. A second server
+/// can't take over a socket that's in use, and a blank message is refused.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_console_broadcast_over_ipc_reaches_everyone() {
+    use conclave_server::ipc::{IpcListener, IpcRequest, IpcResponse, LocalInstanceIpcSender};
+
+    const PORT: u16 = 8102;
+
+    let _wire = wire_stats(
+        "a_console_broadcast_over_ipc_reaches_everyone",
+        &[(Service::Server, PORT)],
+    )
+    .await;
+
+    let tempdir = TempDir::new("conclave_ipc").unwrap();
+    // Keep the socket path short: Unix sockets allow only ~104 bytes.
+    let server_db = tempdir.path().join("ipc.db");
+
+    let (server, _password) = conclave_server::State::new(
+        "IPC Server".into(),
+        "Description".into(),
+        LOCALHOST,
+        Some("localhost".into()),
+        backend(PORT),
+        false,
+        &server_db,
+    )
+    .unwrap();
+    server.start_ipc().unwrap();
+    let socket = server.ipc_socket_path();
+    assert_eq!(socket, tempdir.path().join("conclave.sock"));
+    assert!(
+        IpcListener::bind(server.clone(), socket.clone()).is_err(),
+        "a second server must not take over a live socket"
+    );
+    let server_clone = server.clone();
+    let server_process = tokio::spawn(async move { server_clone.serve().await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let guest = conclave_client::Client::new(
+        tempdir
+            .path()
+            .join(format!("guest_{}.toml", Uuid::new_v4())),
+    )
+    .unwrap()
+    .connect(
+        LOCALHOST.to_string().as_str(),
+        PORT,
+        true,
+        "guest".to_string(),
+        None,
+        None,
+        None,
+        String::new(),
+        std::collections::BTreeMap::new(),
+    )
+    .await
+    .unwrap();
+
+    let send = async |message: &str| {
+        LocalInstanceIpcSender::connect(&socket)
+            .await
+            .unwrap()
+            .request(&IpcRequest::SendBroadcast(message.to_string()))
+            .await
+            .unwrap()
+    };
+
+    assert!(matches!(send("   ").await, IpcResponse::Error(_)));
+    assert_eq!(
+        send("Maintenance in 5 minutes.").await,
+        IpcResponse::BroadcastSent
+    );
+    let (broadcast, waiting) =
+        eventually("the console broadcast", || guest.pending_broadcast()).await;
+    assert_eq!(waiting, 1, "the blank message must not have been sent");
+    assert_eq!(broadcast.message, "Maintenance in 5 minutes.");
+    assert!(broadcast.console);
+
+    // Stopping removes the socket, so nothing is left behind.
+    server.stop_ipc().await;
+    assert!(!socket.exists());
+    server_process.abort();
+}
+
 /// Every file transfer shared in a group conversation, in the order it shows them.
 fn group_transfers(
     conn: &conclave_client::conn::ConclaveConnection,

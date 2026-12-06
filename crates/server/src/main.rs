@@ -55,6 +55,13 @@ struct Admin {
 enum AdminActions {
     /// Reset the admin password
     ResetAdminPassword,
+
+    /// Send a broadcast message to everyone connected to the running server
+    #[cfg(unix)]
+    Broadcast {
+        /// The message to send
+        message: String,
+    },
 }
 
 /// Get a file path and parse as configuration
@@ -86,10 +93,29 @@ impl Default for Run {
 async fn common_main(args: Args) -> Result<State> {
     let run = match args {
         Args::Admin(admin) => {
-            // The IP, ports, and mdns options don't matter as we won't start the server.
-            let state = State::load(IpAddr::V4(Ipv4Addr::LOCALHOST), 9998, false, &admin.db)?;
             match &admin.action {
+                #[cfg(unix)]
+                AdminActions::Broadcast { message } => {
+                    let directory = admin.db.parent().unwrap_or(std::path::Path::new(""));
+                    let path = conclave_server::ipc::socket_path(directory);
+                    let sender =
+                        conclave_server::ipc::LocalInstanceIpcSender::connect(&path).await?;
+                    match sender
+                        .request(&conclave_server::ipc::IpcRequest::SendBroadcast(
+                            message.clone(),
+                        ))
+                        .await?
+                    {
+                        conclave_server::ipc::IpcResponse::BroadcastSent => {
+                            println!("Broadcast sent.");
+                        }
+                        conclave_server::ipc::IpcResponse::Error(e) => anyhow::bail!(e),
+                    }
+                }
                 AdminActions::ResetAdminPassword => {
+                    // The IP, ports, and mdns options don't matter as we won't start the server.
+                    let state =
+                        State::load(IpAddr::V4(Ipv4Addr::LOCALHOST), 9998, false, &admin.db)?;
                     let password = Password::new()
                         .with_prompt("New Password")
                         .with_confirmation("Confirm password", "Passwords mismatch")
@@ -135,6 +161,37 @@ async fn common_main(args: Args) -> Result<State> {
         .with_blocked_ips(config.blocked))
 }
 
+/// Start the local admin socket. A failure is logged but doesn't stop the server.
+#[cfg(unix)]
+fn start_ipc(state: &State) {
+    if let Err(e) = state.start_ipc() {
+        tracing::error!("Local admin requests are unavailable: {e}");
+    }
+}
+
+/// Resolves when the process is asked to stop: Ctrl-C (SIGINT) anywhere, and
+/// SIGTERM (`kill`, `systemctl stop`) on Unix.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+                return;
+            }
+            Err(e) => tracing::error!("Can't listen for SIGTERM: {e}"),
+        }
+    }
+    if let Err(e) = tokio::signal::ctrl_c().await {
+        tracing::error!("Can't listen for Ctrl-C: {e}");
+        std::future::pending::<()>().await;
+    }
+}
+
 #[cfg(not(feature = "gui"))]
 #[tokio::main]
 async fn main() -> Result<std::process::ExitCode> {
@@ -148,7 +205,20 @@ async fn main() -> Result<std::process::ExitCode> {
         Args::default()
     };
     let state = common_main(args).await?;
-    state.serve().await?;
+    #[cfg(unix)]
+    start_ipc(&state);
+
+    let result = tokio::select! {
+        result = state.serve() => result,
+        () = shutdown_signal() => {
+            tracing::info!("Shutting down");
+            Ok(())
+        }
+    };
+
+    #[cfg(unix)]
+    state.stop_ipc().await;
+    result?;
     Ok(std::process::ExitCode::SUCCESS)
 }
 
@@ -181,6 +251,9 @@ fn main() -> eframe::Result {
         }
     });
 
+    #[cfg(unix)]
+    start_ipc(&state);
+
     #[cfg(debug_assertions)]
     {
         let wgpu = wgpu::Instance::enabled_backend_features();
@@ -202,11 +275,27 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let app = state.clone();
+    let result = eframe::run_native(
         "Conclave Server",
         options,
-        Box::new(|_cc| Ok(Box::new(state))),
-    )
+        Box::new(move |cc| {
+            // On Ctrl-C or SIGTERM, close the window as if the user had, so
+            // `run_native` returns and the cleanup below runs.
+            let ctx = cc.egui_ctx.clone();
+            tokio::spawn(async move {
+                shutdown_signal().await;
+                tracing::info!("Shutting down");
+                ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+                ctx.request_repaint();
+            });
+            Ok(Box::new(app))
+        }),
+    );
+
+    #[cfg(unix)]
+    rt.block_on(state.stop_ipc());
+    result
 }
 
 #[test]
