@@ -5606,6 +5606,24 @@ impl State {
                     if ui.button("Broadcast…").clicked() {
                         self.show_broadcast = true;
                     }
+                    ui.separator();
+
+                    let mut anonymous = self.anonymous_clients_allowed();
+                    if ui
+                        .checkbox(&mut anonymous, "Allow anonymous users")
+                        .changed()
+                    {
+                        let state = self.clone();
+                        tokio::spawn(async move {
+                            match state.anonymous_clients_enabled(anonymous).await {
+                                Ok(()) => info!(
+                                    "Anonymous users {}",
+                                    if anonymous { "allowed" } else { "disallowed" }
+                                ),
+                                Err(e) => error!("Failed to change anonymous access: {e}"),
+                            }
+                        });
+                    }
                 });
             });
         });
@@ -5815,6 +5833,7 @@ impl eframe::App for State {
                 "Total connections: {}",
                 self.total_visits.load(Ordering::Relaxed)
             ));
+            ui.add_space(8.0);
             ui.separator();
             eframe::egui::widgets::global_theme_preference_buttons(ui);
 
