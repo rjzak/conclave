@@ -112,6 +112,18 @@ pub const SERVER_DEFAULT_PORT: u16 = 9123;
 /// Default tracker port
 pub const TRACKER_DEFAULT_PORT: u16 = 9321;
 
+/// The Conclave project's public tracker, offered to users who haven't added it
+/// (on [`TRACKER_DEFAULT_PORT`]).
+pub const DEFAULT_TRACKER: &str = "tracker.conclave-project.net";
+
+/// Whether `host` names the [`DEFAULT_TRACKER`] (ignoring case and a trailing dot).
+#[must_use]
+pub fn is_default_tracker(host: &str) -> bool {
+    host.strip_suffix('.')
+        .unwrap_or(host)
+        .eq_ignore_ascii_case(DEFAULT_TRACKER)
+}
+
 static TRACING: Once = Once::new();
 
 /// Initialize tracing

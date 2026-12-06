@@ -3,7 +3,7 @@
 //! Trackers tab: add and remove the trackers this server advertises to.
 
 use crate::conn::ConclaveConnection;
-use conclave_common::TRACKER_DEFAULT_PORT;
+use conclave_common::{DEFAULT_TRACKER, TRACKER_DEFAULT_PORT, is_default_tracker};
 
 use eframe::egui;
 
@@ -20,6 +20,7 @@ pub fn ui(ui: &mut egui::Ui, conn: &ConclaveConnection, key: &str) {
     });
 
     let mut add_tracker = false;
+    let mut add_default = false;
     let mut remove_tracker: Option<(String, u16)> = None;
 
     ui.horizontal(|ui| {
@@ -47,6 +48,16 @@ pub fn ui(ui: &mut egui::Ui, conn: &ConclaveConnection, key: &str) {
             }
         });
     }
+    if !trackers.iter().any(|t| is_default_tracker(&t.host)) {
+        ui.add_space(4.0);
+        if ui
+            .button("Add default tracker")
+            .on_hover_text(format!("{DEFAULT_TRACKER}:{TRACKER_DEFAULT_PORT}"))
+            .clicked()
+        {
+            add_default = true;
+        }
+    }
 
     // ── Perform queued actions ────────────────────────────────────────────
     if add_tracker && let Ok(parsed) = port.parse::<u16>() {
@@ -54,6 +65,15 @@ pub fn ui(ui: &mut egui::Ui, conn: &ConclaveConnection, key: &str) {
         let host_value = std::mem::take(&mut host);
         tokio::spawn(async move {
             let _ = conn.admin_add_tracker(host_value, parsed).await;
+            let _ = conn.admin_list_trackers().await;
+        });
+    }
+    if add_default {
+        let conn = conn.clone();
+        tokio::spawn(async move {
+            let _ = conn
+                .admin_add_tracker(DEFAULT_TRACKER.to_string(), TRACKER_DEFAULT_PORT)
+                .await;
             let _ = conn.admin_list_trackers().await;
         });
     }

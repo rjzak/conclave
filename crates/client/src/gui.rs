@@ -17,7 +17,9 @@ use conclave_common::server::{
 };
 use conclave_common::tracker::{Advertise, Tracker, TrackerWithKey};
 use conclave_common::url::{ServerUrl, parse_server_url, without_credentials};
-use conclave_common::{SERVER_DEFAULT_PORT, TRACKER_DEFAULT_PORT};
+use conclave_common::{
+    DEFAULT_TRACKER, SERVER_DEFAULT_PORT, TRACKER_DEFAULT_PORT, is_default_tracker,
+};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2738,9 +2740,28 @@ impl ConclaveGUI {
                             && !form_host.is_empty()
                             && form_port.parse::<u16>().is_ok();
                         ui.add_space(4.0);
-                        if ui.add_enabled(can_add, egui::Button::new("Add")).clicked() {
-                            add_request = true;
-                        }
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(can_add, egui::Button::new("Add")).clicked() {
+                                add_request = true;
+                            }
+                            // Goes through the same key confirmation as any other
+                            // tracker, by filling in the form and adding it.
+                            if !trackers.iter().any(|t| is_default_tracker(&t.host))
+                                && ui
+                                    .add_enabled(
+                                        !is_pending && !has_pending_info,
+                                        egui::Button::new("Add default tracker"),
+                                    )
+                                    .on_hover_text(format!(
+                                        "{DEFAULT_TRACKER}:{TRACKER_DEFAULT_PORT}"
+                                    ))
+                                    .clicked()
+                            {
+                                form_host = DEFAULT_TRACKER.to_string();
+                                form_port = TRACKER_DEFAULT_PORT.to_string();
+                                add_request = true;
+                            }
+                        });
                     });
 
                     // Confirmation dialog
