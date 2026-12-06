@@ -13,7 +13,7 @@ conclave-tracker = { path = "crates/tracker", version = "0.0", default-features 
 anyhow = { version = "1.0", default-features = false }
 arboard = { version = "3.7.0", default-features = false }
 argon2 = { version = "0.6.0", default-features = false }
-async-sqlite = { version = "0.7.0", default-features = false }
+async-sqlite = { version = "0.8.0", default-features = false }
 base64 = { version = "0.23.1", default-features = false }
 chacha20poly1305 = { version = "0.11.0", default-features = false }
 clap = { version = "4.6.10", default-features = false }
@@ -31,8 +31,8 @@ hkdf = { version = "0.13.0", default-features = false }
 home = { version = "0.5.12", default-features = false }
 image = { version = "0.25.10", default-features = false }
 ip_network = { version = "0.4.1", default-features = false }
-jiff = { version = "1.0.3", default-features = false }
-mdns-sd = { version = "0.22.0", default-features = false }
+jiff = { version = "1.1.0", default-features = false }
+mdns-sd = { version = "0.22.1", default-features = false }
 objc2 = { version = "0.6.5", default-features = false }
 objc2-foundation = { version = "0.3.2", default-features = false }
 ml-dsa = { version = "0.1.2", default-features = false }
@@ -43,9 +43,9 @@ rfd = { version = "0.18.0", default-features = false }
 semver = { version = "1.0", default-features = false }
 serde = { version = "1.0", default-features = false }
 serde_json = { version = "1.0", default-features = false }
-sha2 = { version = "0.11.2", default-features = false }
+sha2 = { version = "0.11.3", default-features = false }
 socket2 = { version = "0.6.5", default-features = false }
-sysinfo = { version = "0.40.4", default-features = false }
+sysinfo = { version = "0.40.5", default-features = false }
 tempdir = { version = "0.3.7", default-features = false }
 tokio = { version = "1.54.1", default-features = false }
 toml = { version = "1.2.3", default-features = false }
@@ -54,8 +54,8 @@ tracing-journald = { version = "0.3.2", default-features = false }
 tracing-layer-win-eventlog = { version = "1.0.1", default-features = false }
 tracing-subscriber = { version = "0.3.23", default-features = false }
 uuid = { version = "1.29.3", default-features = false }
-windows-registry = { version = "0.100.0", default-features = false }
-wgpu = { version = "30", default-features = false } # Needs to be the same version used by egui
+windows-registry = { version = "0.101.0", default-features = false }
+wgpu = { version = "30.0", default-features = false } # Needs to be the same version used by egui
 winresource = { version = "0.1.34", default-features = false }
 zeroize = { version = "1.9.2", default-features = false }
 
