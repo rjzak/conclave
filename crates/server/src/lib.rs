@@ -1935,36 +1935,62 @@ impl State {
     /// send the advertisement, and re-send it whenever our information changes.
     /// Dropping the connection (on shutdown or when the tracker is removed) tells
     /// the tracker we are gone. Reconnects with a short delay after any failure.
+    ///
+    /// The tracker never writes on this connection, so the read side only
+    /// watches for it going away: end-of-file means it closed (it stopped or
+    /// restarted). A tracker host that vanished without closing is caught by
+    /// TCP keepalive, which makes the read fail.
     async fn advertise_to_tracker(&self, tracker: &TrackerWithKey) {
+        use tokio::io::AsyncReadExt;
+
         /// Delay before reconnecting after a connection failure.
         const RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
         /// How often to re-check that this tracker is still configured.
         const LIVENESS_CHECK: std::time::Duration = std::time::Duration::from_secs(10);
+        /// Limit on connecting or sending, so an unresponsive tracker can't stall us.
+        const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
         let mut updates = self.tracker_update.subscribe();
+        let name = tracker.as_string();
 
         while self.serving.load(Ordering::Relaxed) && self.has_tracker(tracker).await {
-            let mut stream = match TcpStream::connect(tracker.as_string()).await {
-                Ok(stream) => stream,
-                Err(e) => {
-                    error!("Failed to connect to tracker {}: {e}", tracker.as_string());
+            let mut stream = match tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(&name)).await
+            {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(e)) => {
+                    error!("Failed to connect to tracker {name}: {e}");
+                    tokio::time::sleep(RECONNECT_DELAY).await;
+                    continue;
+                }
+                Err(_) => {
+                    error!("Timed out connecting to tracker {name}");
                     tokio::time::sleep(RECONNECT_DELAY).await;
                     continue;
                 }
             };
+            if let Err(e) = Self::tracker_keepalive(&stream) {
+                warn!("Couldn't enable keepalive for tracker {name}: {e}");
+            }
+            let (mut read, mut write) = stream.split();
 
             let advert = AdvertiseServer(self.advertisement().await);
-            if let Err(e) = advert.send(&mut stream).await {
-                error!(
-                    "Failed to advertise to tracker {}: {e}",
-                    tracker.as_string()
-                );
-                tokio::time::sleep(RECONNECT_DELAY).await;
-                continue;
+            match tokio::time::timeout(IO_TIMEOUT, advert.send(&mut write)).await {
+                Ok(Ok(())) => info!("Advertising to tracker {name}"),
+                Ok(Err(e)) => {
+                    error!("Failed to advertise to tracker {name}: {e}");
+                    tokio::time::sleep(RECONNECT_DELAY).await;
+                    continue;
+                }
+                Err(_) => {
+                    error!("Timed out advertising to tracker {name}");
+                    tokio::time::sleep(RECONNECT_DELAY).await;
+                    continue;
+                }
             }
 
             // Hold the connection open, re-advertising on every change, until we
             // stop serving, the tracker is removed, or the connection breaks.
+            let mut ignored = [0u8; 64];
             loop {
                 tokio::select! {
                     changed = updates.changed() => {
@@ -1972,8 +1998,26 @@ impl State {
                             return; // state dropped: shutting down
                         }
                         let advert = AdvertiseServer(self.advertisement().await);
-                        if advert.send(&mut stream).await.is_err() {
-                            break; // reconnect
+                        if !matches!(
+                            tokio::time::timeout(IO_TIMEOUT, advert.send(&mut write)).await,
+                            Ok(Ok(()))
+                        ) {
+                            warn!("Lost connection to tracker {name}; reconnecting");
+                            break;
+                        }
+                    }
+                    received = read.read(&mut ignored) => {
+                        match received {
+                            // The tracker sends nothing; ignore it if that changes.
+                            Ok(n) if n > 0 => {}
+                            Ok(_) => {
+                                warn!("Tracker {name} closed the connection; reconnecting");
+                                break;
+                            }
+                            Err(e) => {
+                                warn!("Lost connection to tracker {name}: {e}; reconnecting");
+                                break;
+                            }
                         }
                     }
                     () = tokio::time::sleep(LIVENESS_CHECK) => {
@@ -1988,6 +2032,19 @@ impl State {
 
             tokio::time::sleep(RECONNECT_DELAY).await;
         }
+    }
+
+    /// Turn on TCP keepalive for a tracker connection, so a tracker whose host
+    /// disappeared without closing the connection is noticed in about a minute
+    /// rather than never. It also keeps NAT and firewall state for the idle
+    /// connection from expiring.
+    #[inline]
+    fn tracker_keepalive(stream: &TcpStream) -> std::io::Result<()> {
+        let keepalive = socket2::TcpKeepalive::new()
+            .with_time(std::time::Duration::from_secs(30))
+            .with_interval(std::time::Duration::from_secs(10))
+            .with_retries(3);
+        socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive)
     }
 
     /// Run the server logic, does not return.

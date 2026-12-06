@@ -35,6 +35,7 @@ jiff = { workspace = true, features = ["serde", "std"] }
 mdns-sd = { workspace = true }
 postcard = { workspace = true, features = ["alloc", "use-std"] }
 semver = { workspace = true }
+socket2 = { workspace = true, features = ["all"] }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["alloc", "std"] }
 sysinfo = { workspace = true, features = ["disk", "network"] }

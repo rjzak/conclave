@@ -897,6 +897,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "socket2",
  "sysinfo",
  "tempdir",
  "tokio",

@@ -2392,3 +2392,78 @@ async fn group_direct_messages_reach_only_the_group() {
 
     server_process.abort();
 }
+
+/// A server advertising to a tracker reconnects when the tracker dies and comes
+/// back, even though nothing about the server changed in the meantime.
+///
+/// No wire-stats proxy here: a proxy would keep the server's side of the
+/// connection open after the tracker died, hiding exactly what's being tested.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_readvertises_after_the_tracker_restarts() {
+    const SERVER_PORT: u16 = 8103;
+    const TRACKER_PORT: u16 = 8104;
+
+    let keys = conclave_tracker::Keys::default();
+
+    // The first tracker runs on its own runtime so it can be killed outright:
+    // shutting the runtime down drops every task and closes every socket, as
+    // when a tracker process dies.
+    let first_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let first_tracker = Arc::new(conclave_tracker::State::new(
+        LOCALHOST,
+        TRACKER_PORT,
+        keys.clone(),
+        Vec::new(),
+    ));
+    let first_clone = first_tracker.clone();
+    first_runtime.spawn(async move { first_clone.serve().await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let tempdir = TempDir::new("conclave_tracker_restart").unwrap();
+    let (server, _password) = conclave_server::State::new(
+        "Restart Server".into(),
+        "Description".into(),
+        LOCALHOST,
+        Some("localhost".into()),
+        SERVER_PORT,
+        false,
+        tempdir.path().join("server.db"),
+    )
+    .unwrap();
+    server.add_tracker(LOCALHOST, TRACKER_PORT).await.unwrap();
+    let server_clone = server.clone();
+    let server_process = tokio::spawn(async move { server_clone.serve().await.unwrap() });
+
+    let listed = async |tracker: &conclave_tracker::State, what: &str| {
+        for _ in 0..150 {
+            if tracker.servers().servers.len() == 1 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("the server was never listed by the {what} tracker");
+    };
+    listed(&first_tracker, "first").await;
+
+    // Kill the tracker, then start a new one on the same port.
+    first_runtime.shutdown_background();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let second_tracker = Arc::new(conclave_tracker::State::new(
+        LOCALHOST,
+        TRACKER_PORT,
+        keys,
+        Vec::new(),
+    ));
+    let second_clone = second_tracker.clone();
+    let tracker_process = tokio::spawn(async move { second_clone.serve().await.unwrap() });
+
+    listed(&second_tracker, "restarted").await;
+    assert_eq!(second_tracker.servers().servers[0].name, "Restart Server");
+
+    server_process.abort();
+    tracker_process.abort();
+}
