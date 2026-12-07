@@ -1,9 +1,19 @@
-conclave-server (0.0.2-1) unreleased; urgency=low
+conclave-server (0.0.2-1) unstable; urgency=low
 
   * Server admin can set whether or not anonymous users are allowed.
   * Server updates clients when max number of users config is changed.
+  * Console admin can use IPC commands for some admin tasks.
+  * Server reconnects to a tracker when a connection drops.
+  * Server has an optional block list.
+  * Users can have group messages.
+  * Reactions to direct messages, chats, forums.
+  * Polls in forums.
+  * File sharing in direct messages.
+  * Client encryption key no longer optional.
+  * Various bug fixes.
+  * Dependency updates
 
- -- Richard Zak <richard.j.zak@gmail.com>  Fri, 11 Sept 2026 23:49:50 -0400
+ -- Richard Zak <richard.j.zak@gmail.com>  Sun, 06 Dec 2026 20:10:50 -0400
 
 conclave-server (0.0.1-1) unstable; urgency=low
 

@@ -1,0 +1,14 @@
+conclave-client (0.0.2-1) unstable; urgency=low
+
+  * Server admin can send a broadcast to all users.
+  * Server admin sees tracker key info before registering a server with a tracker.
+  * Users can have group messages.
+  * Client can respond to conclave:// links.
+  * Colour emojis.
+  * Don't connect to server if the key has changed.
+  * Reactions for direct messages, forums, chat.
+  * File sharing in direct messages.
+  * Polls in forums.
+  * Dependency updates
+
+ -- Richard Zak <richard.j.zak@gmail.com>  Sun, 06 Dec 2026 20:10:50 -0400

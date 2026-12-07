@@ -17,7 +17,7 @@
 ### Phase 2
 - [X] Add forums.
 - [X] Add file sharing and permissions for shared files and filesystem.
-- [ ] Add support for `conclave://` links.
+- [X] Add support for `conclave://` links.
 - [ ] Add optional forum content expiration.
 - [ ] Add forum search functionality.
 - [X] Add reactions to forum posts.
