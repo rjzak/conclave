@@ -14,6 +14,7 @@ use ed25519_dalek::VerifyingKey;
 use jiff::{SignedDuration, Timestamp};
 use semver::Version;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -28,7 +29,11 @@ pub struct Tracker {
 }
 
 impl Tracker {
-    /// Query the tracker for its key, returning the version of the tracker data with the key
+    /// Query the tracker for its key, returning the version of the tracker data with the key.
+    ///
+    /// This is the first-contact step: the key it returns should be shown to a person
+    /// to confirm before it's saved, as SSH does with a new host key. After that, the
+    /// saved key is checked against the tracker's signed server lists.
     ///
     /// # Errors
     ///
@@ -104,7 +109,87 @@ pub struct TrackerWithKey {
     pub key: MlDsaPublicKey,
 }
 
+/// A tracker's signed server list failed to verify with the key saved for it:
+/// its key has changed, or something is impersonating it. Like SSH, we refuse
+/// to use it; if the change is expected, remove the tracker and add it again to
+/// accept the new key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackerKeyChanged {
+    /// The tracker's address, `host:port`.
+    pub tracker: String,
+}
+
+impl std::fmt::Display for TrackerKeyChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "The key of tracker {} has changed, so it may be an impostor. If the change is \
+             expected, remove the tracker and add it again.",
+            self.tracker
+        )
+    }
+}
+
+impl std::error::Error for TrackerKeyChanged {}
+
 impl TrackerWithKey {
+    /// Connect to the tracker and check that it signs with the saved key, by
+    /// verifying a [`TrackerProtocol::GetServers`] reply, before anything else
+    /// is sent. The returned stream is ready for [`TrackerProtocol::Subscribe`]
+    /// or [`TrackerProtocol::AdvertiseServer`].
+    ///
+    /// # Errors
+    ///
+    /// Network errors may result. If the signature doesn't verify, the error is
+    /// a [`TrackerKeyChanged`] (find it with `downcast_ref`).
+    pub async fn connect_verified(&self) -> anyhow::Result<TcpStream> {
+        let mut stream = TcpStream::connect(self.as_string()).await?;
+        self.get_servers(&mut stream).await?;
+        Ok(stream)
+    }
+
+    /// Ask for the tracker's server list on `stream` and verify its signature
+    /// with the saved key.
+    ///
+    /// # Errors
+    ///
+    /// Network errors may result. If the signature doesn't verify, the error is
+    /// a [`TrackerKeyChanged`].
+    pub async fn get_servers<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: &mut S,
+    ) -> anyhow::Result<SignedServerList> {
+        TrackerProtocol::GetServers.send(stream).await?;
+        let TrackerProtocol::ServersList(list) = TrackerProtocol::receive(stream).await? else {
+            bail!("Unexpected response from tracker {}", self.as_string());
+        };
+        self.check(list)
+    }
+
+    /// Verify a server list from this tracker with the saved key.
+    ///
+    /// # Errors
+    ///
+    /// A [`TrackerKeyChanged`] if the signature doesn't verify.
+    pub fn check(&self, list: SignedServerList) -> anyhow::Result<SignedServerList> {
+        if list.verify(&self.key) {
+            Ok(list)
+        } else {
+            Err(TrackerKeyChanged {
+                tracker: self.as_string(),
+            }
+            .into())
+        }
+    }
+
+    /// SHA-256 fingerprint of the key, in hex, for people to compare. This doesn't mean SHA-256
+    /// is used as part of the security implementation, it's to have a shorter hash for humans to
+    /// look at.
+    #[must_use]
+    pub fn fingerprint(&self) -> String {
+        hex::encode(Sha256::digest(self.key_bytes()))
+    }
+
     /// Returns the public key in its encoded form
     #[inline]
     #[must_use]
@@ -420,5 +505,57 @@ impl TrackerProtocol {
         stream.read_exact(&mut bytes).await?;
 
         postcard::from_bytes(&bytes).map_err(|e| anyhow!("Failed to deserialize message: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SignedServerList, TrackerKeyChanged, TrackerProtocol, TrackerWithKey};
+    use crate::pqc::{Generate, Keypair, MlDsaPrivateKey};
+
+    use semver::Version;
+
+    fn tracker(key: &MlDsaPrivateKey) -> TrackerWithKey {
+        TrackerWithKey {
+            host: "tracker.example".into(),
+            port: 9321,
+            key: key.verifying_key(),
+        }
+    }
+
+    /// A tracker answering `GetServers` over an in-memory pipe, the way the real
+    /// tracker does.
+    async fn answer_one(key: MlDsaPrivateKey, mut stream: tokio::io::DuplexStream) {
+        let TrackerProtocol::GetServers = TrackerProtocol::receive(&mut stream).await.unwrap()
+        else {
+            panic!("expected GetServers");
+        };
+        let list = SignedServerList::new(Vec::new(), Version::new(0, 0, 1), &key);
+        TrackerProtocol::ServersList(list)
+            .send(&mut stream)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_list_signed_with_another_key_means_the_key_changed() {
+        let real = MlDsaPrivateKey::generate();
+        let impostor = MlDsaPrivateKey::generate();
+
+        let (mut ours, theirs) = tokio::io::duplex(16 * 1024);
+        let answering = tokio::spawn(answer_one(real.clone(), theirs));
+        assert!(tracker(&real).get_servers(&mut ours).await.is_ok());
+        answering.await.unwrap();
+
+        let (mut ours, theirs) = tokio::io::duplex(16 * 1024);
+        let answering = tokio::spawn(answer_one(impostor, theirs));
+        let error = tracker(&real).get_servers(&mut ours).await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<TrackerKeyChanged>(),
+            Some(&TrackerKeyChanged {
+                tracker: "tracker.example:9321".into()
+            })
+        );
+        answering.await.unwrap();
     }
 }

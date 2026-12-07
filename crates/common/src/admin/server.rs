@@ -52,8 +52,14 @@ pub enum ServerAdminMessagesEncrypted {
     /// Request the list of configured trackers.
     ListTrackers,
 
-    /// Add a tracker by host and port.
-    AddTracker(Tracker),
+    /// Fetch a tracker's key, from the server's side of the network, so the
+    /// admin can check it before adding the tracker. Answered with
+    /// [`ClientAdminMessagesEncrypted::TrackerKeyResponse`].
+    FetchTrackerKey(Tracker),
+
+    /// Add a tracker with the key the admin confirmed. The server only
+    /// advertises to it while its signed server list verifies with this key.
+    AddTracker(TrackerWithKey),
 
     /// Remove a tracker by host and port.
     RemoveTracker(Tracker),
@@ -169,8 +175,11 @@ pub enum ClientAdminMessagesEncrypted {
     /// The list of groups a user may belong to.
     GroupsResponse(Vec<Group>),
 
-    /// The configured trackers as `(host, port)` pairs.
-    TrackersResponse(Vec<TrackerWithKey>),
+    /// The configured trackers.
+    TrackersResponse(Vec<AdminTracker>),
+
+    /// A tracker's key, fetched for the admin to confirm before adding it.
+    TrackerKeyResponse(TrackerWithKey),
 
     /// The chatrooms and their group restrictions.
     ChatroomsResponse(Vec<Chatroom>),
@@ -195,6 +204,17 @@ pub enum ClientAdminMessagesEncrypted {
 
     /// Acknowledges that an administrative action succeeded.
     ActionOk,
+}
+
+/// A tracker configured on the server, as listed for the admin.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct AdminTracker {
+    /// The tracker and the key saved for it.
+    pub tracker: TrackerWithKey,
+
+    /// The tracker's server list didn't verify with the saved key on its last
+    /// connection, so the server isn't advertising to it.
+    pub key_changed: bool,
 }
 
 /// Server-wide limits an administrator can view and change.

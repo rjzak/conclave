@@ -20,6 +20,9 @@ pub mod config;
 /// Server connection management and protocol handling.
 pub mod conn;
 
+/// Tracker key confirmation and warnings shared by the GUI and admin UI.
+pub mod trackerui;
+
 use crate::config::{BookmarkEntry, ClientConfig, KnownHost};
 use crate::conn::ConclaveConnection;
 use conclave_common::net::tcp::{DefaultEncryptedStream, EncryptedStream};
@@ -27,7 +30,9 @@ use conclave_common::server::{
     AuthRequest, ClientMessagesEncrypted, ServerInformation, ServerMessagesEncrypted,
     UserAuthentication, VerifyingKey, unencrypted,
 };
-use conclave_common::tracker::{Advertise, Tracker, TrackerProtocol, TrackerWithKey};
+use conclave_common::tracker::{
+    Advertise, Tracker, TrackerKeyChanged, TrackerProtocol, TrackerWithKey,
+};
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -51,6 +56,10 @@ pub struct Client {
 
     /// Trackers, domain or IP and port
     trackers: Arc<DashSet<TrackerWithKey>>,
+
+    /// Addresses (`host:port`) of trackers whose server list failed to verify
+    /// with their saved key, so we're ignoring them until the user re-adds them.
+    tracker_key_changed: Arc<DashSet<String>>,
 
     /// Config file path
     config_file: PathBuf,
@@ -94,6 +103,7 @@ impl Client {
         Ok(Self {
             connection: Arc::new(RwLock::new(Vec::new())),
             trackers: Arc::new(DashSet::from_iter(config.trackers.clone())),
+            tracker_key_changed: Arc::new(DashSet::new()),
             config_file: path,
             config: Arc::new(RwLock::new(config)),
         })
@@ -143,6 +153,8 @@ impl Client {
                 "Adding tracker {}:{} to database",
                 tracker_with_key.host, tracker_with_key.port
             );
+            self.tracker_key_changed
+                .remove(&tracker_with_key.as_string());
             self.trackers.insert(tracker_with_key.clone());
             self.config.write().await.trackers.push(tracker_with_key);
             self.config.read().await.save(&self.config_file)?;
@@ -165,6 +177,7 @@ impl Client {
             }
         }
         if let Some(to_remove) = to_remove {
+            self.tracker_key_changed.remove(&to_remove.as_string());
             self.trackers.remove(&to_remove);
         }
 
@@ -190,6 +203,13 @@ impl Client {
         self.trackers.as_ref().iter().map(|t| t.clone()).collect()
     }
 
+    /// Whether this tracker's last server list failed to verify with its saved
+    /// key: its key changed, or something is impersonating it.
+    #[must_use]
+    pub fn tracker_key_changed(&self, tracker: &TrackerWithKey) -> bool {
+        self.tracker_key_changed.contains(&tracker.as_string())
+    }
+
     /// Get a list of unique servers from all the known trackers.
     ///
     /// # Errors
@@ -207,15 +227,16 @@ impl Client {
             let mut stream =
                 TcpStream::connect(format!("{}:{}", tracker.host, tracker.port)).await?;
 
-            if let Err(e) = TrackerProtocol::GetServers.send(&mut stream).await {
-                error!("Error sending server list request to tracker: {e}");
-                continue;
-            }
-
-            let servers = match TrackerProtocol::receive(&mut stream).await {
-                Ok(TrackerProtocol::ServersList(servers)) => servers,
-                Ok(_) => {
-                    error!("Error unexpected response from tracker");
+            // The list must verify with the saved key; if it doesn't, assume the
+            // tracker's key changed (or it's an impostor) and ignore it, like SSH.
+            let servers = match tracker.get_servers(&mut stream).await {
+                Ok(servers) => {
+                    self.tracker_key_changed.remove(&tracker.as_string());
+                    servers
+                }
+                Err(e) if e.downcast_ref::<TrackerKeyChanged>().is_some() => {
+                    error!("{e} Ignoring it.");
+                    self.tracker_key_changed.insert(tracker.as_string());
                     continue;
                 }
                 Err(e) => {
@@ -241,14 +262,7 @@ impl Client {
                     servers.version, *VERSION
                 );
             }
-            if servers.verify(&tracker.key) {
-                servers_set.extend(servers.servers);
-            } else {
-                let size = servers.servers.len();
-                warn!(
-                    "Received list of {size} servers from tracker but the signature was invalid! Ignoring."
-                );
-            }
+            servers_set.extend(servers.servers);
         }
 
         Ok(servers_set)
@@ -274,8 +288,9 @@ impl Client {
             let out = out.clone();
             let latest = latest.clone();
             let stop_rx = stop_rx.clone();
+            let key_changed = self.tracker_key_changed.clone();
             tokio::spawn(async move {
-                Self::watch_one_tracker(tracker, out, latest, stop_rx).await;
+                Self::watch_one_tracker(tracker, out, latest, stop_rx, key_changed).await;
             });
         }
 
@@ -289,6 +304,7 @@ impl Client {
         out: Arc<std::sync::RwLock<Vec<Advertise>>>,
         latest: Arc<RwLock<std::collections::HashMap<String, Vec<Advertise>>>>,
         mut stop: tokio::sync::watch::Receiver<bool>,
+        key_changed: Arc<DashSet<String>>,
     ) {
         let addr = format!("{}:{}", tracker.host, tracker.port);
 
@@ -312,6 +328,7 @@ impl Client {
                 continue;
             }
 
+            let mut changed = false;
             loop {
                 tokio::select! {
                     // Stop signalled, or the sender was dropped: exit and let the
@@ -319,14 +336,22 @@ impl Client {
                     _ = stop.changed() => return,
                     message = TrackerProtocol::receive(&mut stream) => {
                         match message {
-                            Ok(TrackerProtocol::ServersList(list)) => {
-                                if list.verify(&tracker.key) {
+                            Ok(TrackerProtocol::ServersList(list)) => match tracker.check(list) {
+                                Ok(list) => {
+                                    key_changed.remove(&addr);
                                     latest.write().await.insert(addr.clone(), list.servers);
                                     merge_trackers(&latest, &out).await;
-                                } else {
-                                    warn!("Invalid signature from tracker {addr}");
                                 }
-                            }
+                                // Like SSH, stop using a tracker whose key changed.
+                                // Its key is fixed for this subscription, so
+                                // there's no point reconnecting.
+                                Err(e) => {
+                                    error!("{e} Ignoring it.");
+                                    key_changed.insert(addr.clone());
+                                    changed = true;
+                                    break;
+                                }
+                            },
                             Ok(_) => {}
                             // Disconnected: reconnect after a delay.
                             Err(_) => break,
@@ -339,6 +364,9 @@ impl Client {
             // disconnected, then push the merged view.
             latest.write().await.remove(&addr);
             merge_trackers(&latest, &out).await;
+            if changed {
+                return;
+            }
 
             if stop_or_delay(&mut stop).await {
                 return;

@@ -2467,3 +2467,196 @@ async fn a_server_readvertises_after_the_tracker_restarts() {
     server_process.abort();
     tracker_process.abort();
 }
+
+/// Like SSH, a saved tracker key is checked on every connection: when the
+/// tracker at an address starts using a different key, the server stops
+/// advertising to it and says so to the admin, and a client ignores it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tracker_whose_key_changed_is_not_used() {
+    const SERVER_PORT: u16 = 8105;
+    const TRACKER_PORT: u16 = 8106;
+
+    // The original tracker runs on its own runtime so it can be killed outright
+    // (see `a_server_readvertises_after_the_tracker_restarts`).
+    let first_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let first_tracker = Arc::new(conclave_tracker::State::new(
+        LOCALHOST,
+        TRACKER_PORT,
+        conclave_tracker::Keys::default(),
+        Vec::new(),
+    ));
+    let first_clone = first_tracker.clone();
+    first_runtime.spawn(async move { first_clone.serve().await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let tempdir = TempDir::new("conclave_tracker_key").unwrap();
+    let (server, _password) = conclave_server::State::new(
+        "Key Server".into(),
+        "Description".into(),
+        LOCALHOST,
+        Some("localhost".into()),
+        SERVER_PORT,
+        false,
+        tempdir.path().join("server.db"),
+    )
+    .unwrap();
+    server.add_tracker(LOCALHOST, TRACKER_PORT).await.unwrap();
+    let server_clone = server.clone();
+    let server_process = tokio::spawn(async move { server_clone.serve().await.unwrap() });
+
+    let client = conclave_client::Client::new(tempdir.path().join("client.toml")).unwrap();
+    let tracker_info = (LOCALHOST, TRACKER_PORT).into();
+    client.add_tracker(&tracker_info).await.unwrap();
+
+    let wait_for = async |what: &str, check: &dyn Fn() -> bool| {
+        for _ in 0..150 {
+            if check() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("timed out waiting for {what}");
+    };
+    wait_for("the first listing", &|| {
+        first_tracker.servers().servers.len() == 1
+    })
+    .await;
+    assert_eq!(client.list_servers_from_trackers().await.unwrap().len(), 1);
+    assert!(!server.admin_list_trackers().await[0].key_changed);
+
+    // Replace the tracker with one using a different key at the same address.
+    first_runtime.shutdown_background();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let impostor = Arc::new(conclave_tracker::State::new(
+        LOCALHOST,
+        TRACKER_PORT,
+        conclave_tracker::Keys::default(),
+        Vec::new(),
+    ));
+    let impostor_clone = impostor.clone();
+    let impostor_process = tokio::spawn(async move { impostor_clone.serve().await.unwrap() });
+
+    // The server notices on its next connection and tells the admin.
+    for _ in 0..150 {
+        if server.admin_list_trackers().await[0].key_changed {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        server.admin_list_trackers().await[0].key_changed,
+        "the server never noticed the key change"
+    );
+    assert!(
+        impostor.servers().servers.is_empty(),
+        "the server advertised to a tracker with the wrong key"
+    );
+
+    // The client ignores it too, and remembers why.
+    assert!(
+        client
+            .list_servers_from_trackers()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(client.tracker_key_changed(&client.list_trackers()[0]));
+
+    server_process.abort();
+    impostor_process.abort();
+}
+
+/// Adding a tracker from the admin UI: the server fetches the tracker's key,
+/// the admin sees it to confirm, and the confirmed key is what gets saved and
+/// used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_admin_confirms_the_tracker_key_the_server_fetched() {
+    const SERVER_PORT: u16 = 8107;
+    const TRACKER_PORT: u16 = 8108;
+
+    let keys = conclave_tracker::Keys::default();
+    let expected = conclave_common::tracker::TrackerWithKey {
+        host: LOCALHOST.to_string(),
+        port: TRACKER_PORT,
+        key: keys.public_key().clone(),
+    }
+    .fingerprint();
+    let tracker = Arc::new(conclave_tracker::State::new(
+        LOCALHOST,
+        TRACKER_PORT,
+        keys,
+        Vec::new(),
+    ));
+    let tracker_clone = tracker.clone();
+    let tracker_process = tokio::spawn(async move { tracker_clone.serve().await.unwrap() });
+
+    let tempdir = TempDir::new("conclave_admin_tracker").unwrap();
+    let (server, password) = conclave_server::State::new(
+        "Admin Tracker Server".into(),
+        "Description".into(),
+        LOCALHOST,
+        Some("localhost".into()),
+        SERVER_PORT,
+        false,
+        tempdir.path().join("server.db"),
+    )
+    .unwrap();
+    let server_clone = server.clone();
+    let server_process = tokio::spawn(async move { server_clone.serve().await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let admin = conclave_client::Client::new(tempdir.path().join("admin.toml"))
+        .unwrap()
+        .connect(
+            LOCALHOST.to_string().as_str(),
+            SERVER_PORT,
+            true,
+            "admin".to_string(),
+            Some(("admin".to_string(), password.to_string()).into()),
+            None,
+            None,
+            String::new(),
+            std::collections::BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    eventually("the admin flag", || admin.is_admin().then_some(())).await;
+
+    // Fetching only shows the key; nothing is saved yet.
+    admin
+        .admin_fetch_tracker_key(LOCALHOST.to_string(), TRACKER_PORT)
+        .await
+        .unwrap();
+    let pending = eventually("the fetched key", || admin.admin_pending_tracker()).await;
+    assert_eq!(pending.fingerprint(), expected);
+    assert!(server.list_trackers().await.is_empty());
+
+    // Confirming saves that key, and the server advertises to the tracker.
+    admin.clear_admin_pending_tracker();
+    admin.admin_add_tracker(pending).await.unwrap();
+    for _ in 0..100 {
+        if tracker.servers().servers.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(tracker.servers().servers.len(), 1);
+    let saved = server.admin_list_trackers().await;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].tracker.fingerprint(), expected);
+    assert!(!saved[0].key_changed);
+
+    // Adding the same tracker again is refused.
+    admin
+        .admin_add_tracker(saved[0].tracker.clone())
+        .await
+        .unwrap();
+    eventually("the duplicate refusal", || admin.admin_error()).await;
+
+    server_process.abort();
+    tracker_process.abort();
+}

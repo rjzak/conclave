@@ -2,6 +2,7 @@
 
 use conclave_client::config::{BookmarkEntry, KnownHost, UserAuth};
 use conclave_client::conn::{ChatLine, ConclaveConnection, DmBody, FileTransfer, TransferState};
+use conclave_client::trackerui::{confirm_tracker_key, tracker_key_changed_label};
 use conclave_client::{Client, DiscoveredServer, discover_servers};
 use conclave_common::admin::server::MAX_BROADCAST_LEN;
 use conclave_common::forum::ForumPost;
@@ -2705,6 +2706,9 @@ impl ConclaveGUI {
                                                     ))
                                                     .monospace(),
                                                 );
+                                                if client_arc.tracker_key_changed(tracker) {
+                                                    tracker_key_changed_label(ui);
+                                                }
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(
                                                         egui::Align::Center,
@@ -2767,45 +2771,13 @@ impl ConclaveGUI {
                     // Confirmation dialog
                     let maybe_tracker = pending_info_arc.read().ok().and_then(|g| g.clone());
                     if let Some(ref tracker) = maybe_tracker {
-                        let key_b64 = tracker.key_as_str();
-                        let key_sha256 = hex::encode(Sha256::digest(tracker.key_bytes()));
-
-                        let mut confirmed = false;
-                        let mut cancelled = false;
-
-                        egui::Window::new("Confirm Tracker")
-                            .collapsible(false)
-                            .resizable(true)
-                            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                            .show(ctx, |ui| {
-                                ui.label(format!("Add tracker {}:{}?", tracker.host, tracker.port));
-                                ui.separator();
-                                ui.label(egui::RichText::new("Public Key (SHA256):").strong());
-                                ui.label(key_sha256);
-                                ui.label(egui::RichText::new("Public Key (base64):").strong());
-                                egui::ScrollArea::vertical()
-                                    .id_salt("tracker_key_scroll")
-                                    .max_height(120.0)
-                                    .show(ui, |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(&key_b64)
-                                                    .monospace()
-                                                    .size(10.0),
-                                            )
-                                            .wrap(),
-                                        );
-                                    });
-                                ui.separator();
-                                ui.horizontal(|ui| {
-                                    if ui.button("Add").clicked() {
-                                        confirmed = true;
-                                    }
-                                    if ui.button("Cancel").clicked() {
-                                        cancelled = true;
-                                    }
-                                });
-                            });
+                        let decision = confirm_tracker_key(
+                            ctx,
+                            tracker,
+                            &format!("Add tracker {}?", tracker.as_string()),
+                        );
+                        let confirmed = decision == Some(true);
+                        let cancelled = decision == Some(false);
 
                         if confirmed {
                             if let Some(tracker) = maybe_tracker {

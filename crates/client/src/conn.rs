@@ -34,8 +34,8 @@ type NamedAcl = (String, DirAcl);
 
 use anyhow::{Result, anyhow};
 use conclave_common::admin::server::{
-    AdminForumTopic, AdminUser, Chatroom, ClientAdminMessagesEncrypted, CreateGroup, CreateUser,
-    Group, GroupMembership, ServerAdminMessagesEncrypted, ServerLimits,
+    AdminForumTopic, AdminTracker, AdminUser, Chatroom, ClientAdminMessagesEncrypted, CreateGroup,
+    CreateUser, Group, GroupMembership, ServerAdminMessagesEncrypted, ServerLimits,
 };
 use conclave_common::tracker::{Tracker, TrackerWithKey};
 use jiff::tz::TimeZone;
@@ -497,7 +497,11 @@ pub struct ConclaveConnection {
     pub(crate) admin_groups: Arc<std::sync::RwLock<Vec<Group>>>,
 
     /// Latest administrative tracker list (populated for admins on request).
-    pub(crate) admin_trackers: Arc<std::sync::RwLock<Vec<TrackerWithKey>>>,
+    pub(crate) admin_trackers: Arc<std::sync::RwLock<Vec<AdminTracker>>>,
+
+    /// A tracker's key the server fetched, awaiting the admin's confirmation
+    /// before it's added (see [`Self::admin_fetch_tracker_key`]).
+    pub(crate) admin_pending_tracker: Arc<std::sync::RwLock<Option<TrackerWithKey>>>,
 
     /// Most recent administrative action error, if any.
     pub(crate) admin_error: Arc<std::sync::RwLock<Option<String>>>,
@@ -626,6 +630,7 @@ impl ConclaveConnection {
             admin_users: Arc::new(std::sync::RwLock::new(Vec::new())),
             admin_groups: Arc::new(std::sync::RwLock::new(Vec::new())),
             admin_trackers: Arc::new(std::sync::RwLock::new(Vec::new())),
+            admin_pending_tracker: Arc::new(std::sync::RwLock::new(None)),
             admin_error: Arc::new(std::sync::RwLock::new(None)),
             chatrooms_available: Arc::new(std::sync::RwLock::new(Vec::new())),
             admin_chatrooms: Arc::new(std::sync::RwLock::new(Vec::new())),
@@ -977,6 +982,12 @@ impl ConclaveConnection {
                                 .admin_trackers
                                 .write()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner) = trackers;
+                        }
+                        ClientAdminMessagesEncrypted::TrackerKeyResponse(tracker) => {
+                            *conn_clone
+                                .admin_pending_tracker
+                                .write()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tracker);
                         }
                         ClientAdminMessagesEncrypted::ChatroomsResponse(chatrooms) => {
                             *conn_clone
@@ -3234,11 +3245,30 @@ impl ConclaveConnection {
 
     /// The most recently received administrative tracker list.
     #[must_use]
-    pub fn admin_trackers(&self) -> Vec<TrackerWithKey> {
+    pub fn admin_trackers(&self) -> Vec<AdminTracker> {
         self.admin_trackers
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// A tracker whose key the server fetched, waiting for the admin to confirm
+    /// it (see [`Self::admin_fetch_tracker_key`]).
+    #[must_use]
+    pub fn admin_pending_tracker(&self) -> Option<TrackerWithKey> {
+        self.admin_pending_tracker
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Forget the tracker waiting for confirmation, once the admin has added
+    /// or cancelled it.
+    pub fn clear_admin_pending_tracker(&self) {
+        *self
+            .admin_pending_tracker
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// The most recent administrative action error, if any.
@@ -3496,15 +3526,32 @@ impl ConclaveConnection {
         .await
     }
 
-    /// (Admin) Add a tracker by host and port.
+    /// (Admin) Ask the server to fetch a tracker's key, so the admin can check
+    /// it before adding the tracker. The key arrives asynchronously and is
+    /// available from [`Self::admin_pending_tracker`].
     ///
     /// # Errors
     ///
     /// Network errors are possible.
-    pub async fn admin_add_tracker(&self, host: String, port: u16) -> Result<()> {
+    pub async fn admin_fetch_tracker_key(&self, host: String, port: u16) -> Result<()> {
         self.send_request(
             &ServerMessagesEncrypted::AdministrativeRequest(
-                ServerAdminMessagesEncrypted::AddTracker(Tracker { host, port }),
+                ServerAdminMessagesEncrypted::FetchTrackerKey(Tracker { host, port }),
+            )
+            .to_vec(),
+        )
+        .await
+    }
+
+    /// (Admin) Add a tracker with the key the admin confirmed.
+    ///
+    /// # Errors
+    ///
+    /// Network errors are possible.
+    pub async fn admin_add_tracker(&self, tracker: TrackerWithKey) -> Result<()> {
+        self.send_request(
+            &ServerMessagesEncrypted::AdministrativeRequest(
+                ServerAdminMessagesEncrypted::AddTracker(tracker),
             )
             .to_vec(),
         )

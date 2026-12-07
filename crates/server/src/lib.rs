@@ -17,8 +17,8 @@ pub mod ipc;
 
 use crate::sqltime::DbTimestamp;
 use conclave_common::admin::server::{
-    AdminForumTopic, AdminUser, Chatroom, ClientAdminMessagesEncrypted, CreateGroup, Group,
-    MAX_BROADCAST_LEN, ServerAdminMessagesEncrypted, is_reserved_red,
+    AdminForumTopic, AdminTracker, AdminUser, Chatroom, ClientAdminMessagesEncrypted, CreateGroup,
+    Group, MAX_BROADCAST_LEN, ServerAdminMessagesEncrypted, is_reserved_red,
 };
 use conclave_common::forum::{
     ForumPost, ForumSignature, ForumThreadInfo, ForumTopic, NewForumPost, NewForumThread,
@@ -40,7 +40,7 @@ use conclave_common::server::{
     unencrypted,
 };
 use conclave_common::tracker::TrackerProtocol::AdvertiseServer;
-use conclave_common::tracker::{Advertise, Tracker, TrackerWithKey};
+use conclave_common::tracker::{Advertise, Tracker, TrackerKeyChanged, TrackerWithKey};
 use conclave_common::{SERVER_DEFAULT_PORT, URL_PROTOCOL};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -333,6 +333,10 @@ pub struct State {
     /// don't start a second task for the same tracker.
     advertising: Arc<RwLock<std::collections::HashSet<TrackerWithKey>>>,
 
+    /// Trackers whose server list failed to verify with their saved key on the last try,
+    /// so we aren't advertising to them (shown to the admin).
+    tracker_key_changed: Arc<RwLock<HashSet<TrackerWithKey>>>,
+
     /// Bumped whenever advertised information changes (name, description, guest
     /// policy, connected-user count) so the advertising tasks re-send at once.
     tracker_update: Arc<tokio::sync::watch::Sender<u64>>,
@@ -568,6 +572,7 @@ impl State {
                 blocked_ips: Arc::new(RwLock::new(Vec::new())),
                 trackers: Arc::new(RwLock::new(Vec::new())),
                 advertising: Arc::new(RwLock::new(HashSet::new())),
+                tracker_key_changed: Arc::new(RwLock::new(HashSet::new())),
                 tracker_update: Arc::new(tokio::sync::watch::channel(0u64).0),
                 connections: Arc::new(RwLock::new(Vec::new())),
                 total_visits: Arc::new(AtomicU32::new(0)),
@@ -780,6 +785,7 @@ impl State {
             blocked_ips: Arc::new(RwLock::new(Vec::new())),
             trackers: Arc::new(RwLock::new(trackers)),
             advertising: Arc::new(RwLock::new(HashSet::new())),
+            tracker_key_changed: Arc::new(RwLock::new(HashSet::new())),
             tracker_update: Arc::new(tokio::sync::watch::channel(0u64).0),
             connections: Arc::new(RwLock::new(Vec::new())),
             total_visits: Arc::new(AtomicU32::new(0)),
@@ -1739,11 +1745,55 @@ impl State {
         self.trackers.read().await.clone()
     }
 
-    /// (Admin) Add a tracker by host and port, then persist the tracker list.
+    /// (Admin) The configured trackers, with whether each one's key has changed.
+    pub async fn admin_list_trackers(&self) -> Vec<AdminTracker> {
+        let changed = self.tracker_key_changed.read().await;
+        self.trackers
+            .read()
+            .await
+            .iter()
+            .map(|tracker| AdminTracker {
+                tracker: tracker.clone(),
+                key_changed: changed.contains(tracker),
+            })
+            .collect()
+    }
+
+    /// (Admin) Add a tracker with a key the admin has already confirmed, then
+    /// persist the tracker list. We only advertise to it while its signed server
+    /// list verifies with this key.
     ///
     /// # Errors
     ///
-    /// Returns an error on a database failure.
+    /// Returns an error if the tracker is already configured, or on a database
+    /// failure.
+    pub async fn add_tracker_with_key(&self, tracker: TrackerWithKey) -> Result<()> {
+        {
+            let mut trackers = self.trackers.write().await;
+            ensure!(
+                !trackers.iter().any(|t| t == &tracker),
+                "Tracker {} is already configured",
+                tracker.as_string()
+            );
+            trackers.push(tracker.clone());
+        }
+        self.tracker_key_changed.write().await.remove(&tracker);
+        // Start advertising to the new tracker right away if we're running.
+        if self.serving.load(Ordering::Relaxed) {
+            self.spawn_advertiser(tracker);
+        }
+        self.persist_trackers().await
+    }
+
+    /// (Admin) Add a tracker by host and port, trusting the key it presents
+    /// now, then persist the tracker list. Prefer fetching the key with
+    /// [`Tracker::as_with_key`], having a person confirm it, and calling
+    /// [`Self::add_tracker_with_key`].
+    ///
+    /// # Errors
+    ///
+    /// An error might occur if the tracker is unreachable or on a database
+    /// failure.
     pub async fn add_tracker_host(&self, host: String, port: u16) -> Result<()> {
         let tracker: Tracker = (host, port).into();
         if self.trackers.read().await.iter().any(|t| t == &tracker) {
@@ -1751,12 +1801,7 @@ impl State {
         }
         // Fetch the tracker's key without holding the trackers lock.
         let tracker = tracker.as_with_key().await?;
-        self.trackers.write().await.push(tracker.clone());
-        // Start advertising to the new tracker right away if we're running.
-        if self.serving.load(Ordering::Relaxed) {
-            self.spawn_advertiser(tracker);
-        }
-        self.persist_trackers().await
+        self.add_tracker_with_key(tracker).await
     }
 
     /// (Admin) Remove a tracker by host and port, then persist the tracker list.
@@ -1769,6 +1814,10 @@ impl State {
             let tracker: Tracker = (host, port).into();
             let mut trackers = self.trackers.write().await;
             trackers.retain(|t| t != &tracker);
+            self.tracker_key_changed
+                .write()
+                .await
+                .retain(|t| t != &tracker);
         }
         self.persist_trackers().await
     }
@@ -1901,6 +1950,18 @@ impl State {
         self.trackers.read().await.iter().any(|t| t == tracker)
     }
 
+    /// The tracker as currently configured, with its saved key; `None` once
+    /// it's removed. Read afresh on each connection, since removing a tracker
+    /// and adding it again may change its key.
+    async fn configured_tracker(&self, tracker: &TrackerWithKey) -> Option<TrackerWithKey> {
+        self.trackers
+            .read()
+            .await
+            .iter()
+            .find(|t| *t == tracker)
+            .cloned()
+    }
+
     /// Wake the advertising tasks so they re-send the current advertisement to
     /// their trackers immediately.
     fn notify_trackers(&self) {
@@ -1949,25 +2010,44 @@ impl State {
         const LIVENESS_CHECK: std::time::Duration = std::time::Duration::from_secs(10);
         /// Limit on connecting or sending, so an unresponsive tracker can't stall us.
         const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+        /// Delay before trying again after a tracker's list failed to verify:
+        /// longer, since it usually takes an admin to resolve.
+        const KEY_CHANGED_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
 
         let mut updates = self.tracker_update.subscribe();
         let name = tracker.as_string();
 
-        while self.serving.load(Ordering::Relaxed) && self.has_tracker(tracker).await {
-            let mut stream = match tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(&name)).await
-            {
-                Ok(Ok(stream)) => stream,
-                Ok(Err(e)) => {
-                    error!("Failed to connect to tracker {name}: {e}");
-                    tokio::time::sleep(RECONNECT_DELAY).await;
-                    continue;
-                }
-                Err(_) => {
-                    error!("Timed out connecting to tracker {name}");
-                    tokio::time::sleep(RECONNECT_DELAY).await;
-                    continue;
-                }
+        while self.serving.load(Ordering::Relaxed) {
+            let Some(current) = self.configured_tracker(tracker).await else {
+                return; // removed
             };
+            // Like SSH: the tracker's signed server list must verify with the
+            // saved key before we tell it anything.
+            let mut stream =
+                match tokio::time::timeout(IO_TIMEOUT, current.connect_verified()).await {
+                    Ok(Ok(stream)) => {
+                        if self.tracker_key_changed.write().await.remove(&current) {
+                            info!("Tracker {name} signs with its saved key again");
+                        }
+                        stream
+                    }
+                    Ok(Err(e)) if e.downcast_ref::<TrackerKeyChanged>().is_some() => {
+                        error!("{e} Not advertising to it.");
+                        self.tracker_key_changed.write().await.insert(current);
+                        tokio::time::sleep(KEY_CHANGED_DELAY).await;
+                        continue;
+                    }
+                    Ok(Err(e)) => {
+                        error!("Failed to connect to tracker {name}: {e}");
+                        tokio::time::sleep(RECONNECT_DELAY).await;
+                        continue;
+                    }
+                    Err(_) => {
+                        error!("Timed out connecting to tracker {name}");
+                        tokio::time::sleep(RECONNECT_DELAY).await;
+                        continue;
+                    }
+                };
             if let Err(e) = Self::tracker_keepalive(&stream) {
                 warn!("Couldn't enable keepalive for tracker {name}: {e}");
             }
@@ -3017,12 +3097,15 @@ impl State {
                 self.remove_user_from_group(m.uid, m.gid).await.map(|()| ok)
             }
             ServerAdminMessagesEncrypted::ListTrackers => Ok(
-                ClientAdminMessagesEncrypted::TrackersResponse(self.list_trackers().await),
+                ClientAdminMessagesEncrypted::TrackersResponse(self.admin_list_trackers().await),
             ),
-            ServerAdminMessagesEncrypted::AddTracker(tracker) => self
-                .add_tracker_host(tracker.host, tracker.port)
+            ServerAdminMessagesEncrypted::FetchTrackerKey(tracker) => tracker
+                .as_with_key()
                 .await
-                .map(|()| ok),
+                .map(ClientAdminMessagesEncrypted::TrackerKeyResponse),
+            ServerAdminMessagesEncrypted::AddTracker(tracker) => {
+                self.add_tracker_with_key(tracker).await.map(|()| ok)
+            }
             ServerAdminMessagesEncrypted::RemoveTracker(tracker) => self
                 .remove_tracker_host(&tracker.host, tracker.port)
                 .await
