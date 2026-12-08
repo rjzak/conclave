@@ -23,6 +23,9 @@ pub mod conn;
 /// Tracker key confirmation and warnings shared by the GUI and admin UI.
 pub mod trackerui;
 
+/// Voice chat in chatrooms: the media socket, Opus, and the microphone and speakers
+pub mod voice;
+
 use crate::config::{BookmarkEntry, ClientConfig, KnownHost};
 use crate::conn::ConclaveConnection;
 use conclave_common::net::tcp::{DefaultEncryptedStream, EncryptedStream};

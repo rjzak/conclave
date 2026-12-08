@@ -2660,3 +2660,206 @@ async fn an_admin_confirms_the_tracker_key_the_server_fetched() {
     server_process.abort();
     tracker_process.abort();
 }
+
+/// Two people talk in a chatroom's voice: the server hands out media tickets, forwards each
+/// speaker's audio to the rest of the room stamped with who sent it, and tells the room who
+/// comes and goes. No audio devices: the test feeds frames in and mixes them out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn voice_reaches_the_rest_of_the_room() {
+    use conclave_common::voice::{FRAME_SAMPLES, SAMPLE_RATE};
+
+    const PORT: u16 = 8109;
+
+    let tempdir = TempDir::new("conclave_voice").unwrap();
+    let (server, _password) = conclave_server::State::new(
+        "Voice Server".into(),
+        "Description".into(),
+        LOCALHOST,
+        Some("localhost".into()),
+        PORT,
+        false,
+        tempdir.path().join(format!("voice_{}.db", Uuid::new_v4())),
+    )
+    .unwrap();
+    let server = Arc::new(server);
+    server.set_chat_enabled(true).await.unwrap();
+    let server_clone = server.clone();
+    let server_process = tokio::spawn(async move { server_clone.serve().await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(server.voice_enabled());
+
+    let connect = async |name: &str| {
+        let conn = conclave_client::Client::new(
+            tempdir
+                .path()
+                .join(format!("{name}_{}.toml", Uuid::new_v4())),
+        )
+        .unwrap()
+        .connect(
+            LOCALHOST.to_string().as_str(),
+            PORT,
+            true,
+            name.to_string(),
+            None,
+            None,
+            None,
+            String::new(),
+            std::collections::BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+        conn.set_voice_devices(false);
+        conn
+    };
+    let ada = connect("Ada").await;
+    let grace = connect("Grace").await;
+    assert!(ada.server_info().voice_enabled);
+
+    ada.chat_join(0).await.unwrap();
+    grace.chat_join(0).await.unwrap();
+    eventually("both in the room", || {
+        ada.chat_room(0).filter(|room| room.users.len() == 2)
+    })
+    .await;
+
+    // Ada joins the voice; Grace, in the text chat, sees her there.
+    ada.voice_join(0).await.unwrap();
+    eventually("Ada's voice session", || {
+        ada.voice_room().filter(|r| *r == 0)
+    })
+    .await;
+    let ada_id = eventually("Ada in the room's voice", || {
+        grace
+            .voice_participants(0)
+            .first()
+            .filter(|p| p.display_name == "Ada")
+            .map(|p| p.id)
+    })
+    .await;
+
+    // Grace joins too, and each sees only the other.
+    grace.voice_join(0).await.unwrap();
+    eventually("Grace's voice session", || grace.voice_room()).await;
+    eventually("Grace in Ada's list", || {
+        let others = ada.voice_participants(0);
+        (others.len() == 1 && others[0].display_name == "Grace").then_some(())
+    })
+    .await;
+    assert_eq!(grace.voice_participants(0).len(), 1);
+    assert!(
+        ada.chat_room(0)
+            .unwrap()
+            .lines
+            .iter()
+            .any(|line| matches!(line, conclave_client::conn::ChatLine::System(text) if text == "Grace joined voice"))
+    );
+
+    // Ada speaks: a 440 Hz tone, frame by frame in real time.
+    let mut t = 0usize;
+    let mut tone = || -> Vec<f32> {
+        (0..FRAME_SAMPLES)
+            .map(|_| {
+                t += 1;
+                #[allow(clippy::cast_precision_loss)]
+                let phase = t as f32 * 440.0 * std::f32::consts::TAU / SAMPLE_RATE as f32;
+                0.5 * phase.sin()
+            })
+            .collect()
+    };
+    let level = |conn: &conclave_client::conn::ConclaveConnection| {
+        let mut out = vec![0.0f32; FRAME_SAMPLES * 4];
+        conn.with_voice(|voice| voice.mix(&mut out)).unwrap();
+        conclave_client::voice::mixer::rms(&out)
+    };
+    for _ in 0..10 {
+        assert!(ada.with_voice(|voice| voice.send_frame(tone())).unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    eventually("Grace to hear Ada", || {
+        let heard = level(&grace);
+        (heard > 0.1).then_some(heard)
+    })
+    .await;
+    // Stamped by the server with Ada's connection id.
+    assert!(grace.with_voice(|voice| voice.speaking(ada_id)).unwrap());
+    // Nobody hears themselves.
+    assert!(level(&ada) < f32::EPSILON);
+
+    // Someone joins and leaves again. Everyone switches to a new key the leaver doesn't have,
+    // and the conversation carries on.
+    let eve = connect("Eve").await;
+    eve.voice_join(0).await.unwrap();
+    eventually("Eve in Grace's list", || {
+        (grace.voice_participants(0).len() == 2).then_some(())
+    })
+    .await;
+    eve.voice_leave().await.unwrap();
+    eventually("Eve gone from Grace's list", || {
+        (grace.voice_participants(0).len() == 1).then_some(())
+    })
+    .await;
+    // Past the switch to the new keys.
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    let ada_keys = ada
+        .with_voice(conclave_client::voice::VoiceSession::shareable_keys)
+        .unwrap();
+    assert_eq!(ada_keys.len(), 1);
+    assert_eq!(ada_keys[0].id(), 1, "Ada moved on to her second key");
+    for _ in 0..100 {
+        if level(&grace) < f32::EPSILON {
+            break;
+        }
+    }
+    for _ in 0..10 {
+        assert!(ada.with_voice(|voice| voice.send_frame(tone())).unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    eventually("Grace to hear Ada with her new key", || {
+        let heard = level(&grace);
+        (heard > 0.1).then_some(heard)
+    })
+    .await;
+    eve.disconnect().await.unwrap();
+
+    // Muted, Ada sends nothing.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    for _ in 0..100 {
+        if level(&grace) < f32::EPSILON {
+            break;
+        }
+    }
+    ada.set_voice_muted(true);
+    for _ in 0..10 {
+        ada.with_voice(|voice| voice.send_frame(tone()));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(level(&grace) < f32::EPSILON, "a muted speaker was heard");
+
+    // Ada leaves; Grace sees her go.
+    ada.voice_leave().await.unwrap();
+    assert_eq!(ada.voice_room(), None);
+    eventually("Ada gone from Grace's list", || {
+        grace.voice_participants(0).is_empty().then_some(())
+    })
+    .await;
+
+    // A room that doesn't exist has no voice to join.
+    ada.voice_join(99).await.unwrap();
+    let notice = eventually("the refusal", || ada.voice_notice()).await;
+    assert!(notice.contains("can't join"), "{notice}");
+    assert_eq!(ada.voice_room(), None);
+
+    // Disabling chat ends everyone's voice.
+    server.set_chat_enabled(false).await.unwrap();
+    eventually("Grace's voice to end", || {
+        grace.voice_room().is_none().then_some(())
+    })
+    .await;
+    assert!(grace.voice_notice().unwrap().contains("disabled"));
+
+    ada.disconnect().await.unwrap();
+    grace.disconnect().await.unwrap();
+    server_process.abort();
+}

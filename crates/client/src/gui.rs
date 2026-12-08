@@ -181,6 +181,109 @@ mod glyph {
     pub const POLL: &str = "▣";
     /// A button that opens a menu.
     pub const MENU: &str = "▾";
+    /// Someone talking in voice.
+    pub const SPEAKING: &str = "🔊";
+    /// Someone in voice, not talking.
+    pub const IN_VOICE: &str = "🎙";
+    /// A muted microphone.
+    pub const MUTED: &str = "🔇";
+}
+
+/// The voice section of a chatroom window: who is in the room's voice (lit while
+/// talking), and buttons to join, mute and leave.
+fn voice_panel(ui: &mut egui::Ui, conn: &ConclaveConnection, room: u16) {
+    let speaking_color = egui::Color32::from_rgb(0x3c, 0xb3, 0x71);
+    let in_voice = conn.voice_room() == Some(room);
+
+    ui.heading("Voice");
+    ui.separator();
+    let participants = conn.voice_participants(room);
+    if in_voice {
+        let (muted, speaking) = conn
+            .with_voice(|voice| (voice.muted(), voice.self_speaking()))
+            .unwrap_or_default();
+        let (icon, color) = if muted {
+            (glyph::MUTED, None)
+        } else if speaking {
+            (glyph::SPEAKING, Some(speaking_color))
+        } else {
+            (glyph::IN_VOICE, None)
+        };
+        let mut text = egui::RichText::new(format!("{icon} You"));
+        if let Some(color) = color {
+            text = text.color(color);
+        }
+        ui.label(text);
+    }
+    for participant in &participants {
+        let speaking = conn
+            .with_voice(|voice| voice.speaking(participant.id))
+            .unwrap_or(false);
+        let text = if speaking {
+            egui::RichText::new(format!("{} {}", glyph::SPEAKING, participant.display_name))
+                .color(speaking_color)
+        } else {
+            egui::RichText::new(format!("{} {}", glyph::IN_VOICE, participant.display_name))
+        };
+        ui.label(text);
+    }
+    if !in_voice && participants.is_empty() {
+        ui.label(egui::RichText::new("Nobody is talking").weak());
+    }
+
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        if in_voice {
+            let muted = conn.voice_muted();
+            let label = if muted { "Unmute" } else { "Mute" };
+            if ui.button(label).clicked() {
+                conn.set_voice_muted(!muted);
+            }
+            if ui.button("Leave voice").clicked() {
+                let conn = conn.clone();
+                tokio::spawn(async move {
+                    let _ = conn.voice_leave().await;
+                });
+            }
+        } else {
+            let elsewhere = conn.voice_room().is_some();
+            let button = ui.button("Join voice");
+            let button = if elsewhere {
+                button.on_hover_text("Leaves the voice of the other room you're in")
+            } else {
+                button
+            };
+            if button.clicked() {
+                let conn = conn.clone();
+                tokio::spawn(async move {
+                    let _ = conn.voice_join(room).await;
+                });
+            }
+        }
+    });
+
+    if let Some(notice) = conn.voice_notice() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(notice)
+                    .small()
+                    .color(ui.visuals().warn_fg_color),
+            );
+            if ui
+                .small_button(glyph::CROSS)
+                .on_hover_text("Dismiss")
+                .clicked()
+            {
+                conn.clear_voice_notice();
+            }
+        });
+    }
+
+    // Keep the speaking indicators current.
+    if in_voice || !participants.is_empty() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+    }
 }
 
 /// Name the colour emoji font is installed under.
@@ -4200,6 +4303,11 @@ impl ConclaveGUI {
                 if let Some((.., conn)) = conn_snapshots.iter().find(|(key, ..)| *key == k) {
                     let conn = conn.clone();
                     tokio::spawn(async move {
+                        // The room's window is where its voice is controlled, so
+                        // closing it leaves the voice too.
+                        if conn.voice_room() == Some(room) {
+                            let _ = conn.voice_leave().await;
+                        }
                         let _ = conn.chat_leave(room).await;
                     });
                 }
@@ -4400,6 +4508,10 @@ impl ConclaveGUI {
                                     });
                                 }
                             });
+                            if conn.server_info().voice_enabled {
+                                ui.add_space(8.0);
+                                voice_panel(ui, &conn, room);
+                            }
                         });
 
                     // Which reactions are this user's own is a matter of

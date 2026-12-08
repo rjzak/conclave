@@ -25,6 +25,11 @@ jobs:
         with:
           persist-credentials: false
       - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 #v1
+      - name: Install ALSA headers (voice chat)
+        if: ${{ runner.os == 'Linux' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev
       - name: Update Rust
         run: rustup update
       - name: cargo test
@@ -63,10 +68,16 @@ jobs:
             release-assets.githubusercontent.com:443
             static.crates.io:443
             static.rust-lang.org:443
+            azure.archive.ubuntu.com:80
+            security.ubuntu.com:80
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 #v1
+      - name: Install ALSA headers (voice chat)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev
       - name: cargo fmt
         run: cargo fmt -- --check
       - name: cargo clippy

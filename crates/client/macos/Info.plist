@@ -45,6 +45,8 @@
 			</array>
 		</dict>
 	</array>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Conclave Client uses the microphone for voice chat.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Conclave Client discovers local Conclave Servers.</string>
 	<key>NSBonjourServices</key>

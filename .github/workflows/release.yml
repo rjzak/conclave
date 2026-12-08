@@ -39,7 +39,7 @@ jobs:
       - name: Install musl
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl musl-dev musl-tools
+          sudo apt-get install -y libasound2-dev musl musl-dev musl-tools
       - name: Setup Rust toolchain
         run: |
           rustup update
@@ -149,6 +149,7 @@ jobs:
           p12_password: ${{ secrets.CERTIFICATE_PASSWORD }}
           sign_args: |
             --for-notarization
+            --entitlements-xml-file=crates/client/macos/client.entitlements
           rcodesign_version: '0.29.0'
       # This GHA seems to be unable to handle a space in the name
       - name: Sign server

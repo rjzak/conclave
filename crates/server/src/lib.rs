@@ -9,6 +9,7 @@
 
 mod files;
 mod sqltime;
+mod voice;
 
 /// Logic for inter-process communication, so a server binary may interact with a server
 /// process for some admin actions
@@ -16,6 +17,7 @@ mod sqltime;
 pub mod ipc;
 
 use crate::sqltime::DbTimestamp;
+use crate::voice::{VoiceMember, VoiceRooms};
 use conclave_common::admin::server::{
     AdminForumTopic, AdminTracker, AdminUser, Chatroom, ClientAdminMessagesEncrypted, CreateGroup,
     Group, MAX_BROADCAST_LEN, ServerAdminMessagesEncrypted, is_reserved_red,
@@ -29,6 +31,9 @@ use conclave_common::net::DEFAULT_REKEY_INTERVAL;
 use conclave_common::net::tcp::{
     DefaultEncryptedStream, EncryptedRead, EncryptedWrite, random_keypair,
 };
+use conclave_common::net::udp::{
+    DefaultDatagramListener, DefaultListenerRead, DefaultListenerWrite, UdpTicket,
+};
 use conclave_common::poll::{NewPoll, Poll, PollOption, PollVote};
 use conclave_common::reaction::{
     MAX_REACTIONS_PER_ITEM, ReactionTally, normalize_emoji, tally_reactions,
@@ -41,6 +46,7 @@ use conclave_common::server::{
 };
 use conclave_common::tracker::TrackerProtocol::AdvertiseServer;
 use conclave_common::tracker::{Advertise, Tracker, TrackerKeyChanged, TrackerWithKey};
+use conclave_common::voice::{VoiceEvent, VoicePacket};
 use conclave_common::{SERVER_DEFAULT_PORT, URL_PROTOCOL};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -363,6 +369,14 @@ pub struct State {
     /// in memory, so it survives the last member leaving but not a restart.
     chat_topics: Arc<RwLock<HashMap<u16, ChatTopic>>>,
 
+    /// Who is in each chatroom's voice. A `std` lock, never held across an `.await`, as the
+    /// media relay consults it for every packet.
+    voice_rooms: Arc<std::sync::Mutex<VoiceRooms>>,
+
+    /// The media (UDP) socket's write half and port, once [`State::serve`] has opened it.
+    /// `None` means voice is unavailable.
+    voice_socket: Arc<std::sync::RwLock<Option<(DefaultListenerWrite, u16)>>>,
+
     /// Whether threaded discussions (forums) are enabled on the server
     forums_enabled: Arc<AtomicBool>,
 
@@ -445,7 +459,12 @@ pub struct State {
 
 impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Conclave Server: {}", self.server_name())
+        f.debug_struct("State")
+            .field("name", &self.server_name())
+            .field("description", &self.server_description())
+            .field("url", &self.url)
+            .field("started", &self.started)
+            .finish_non_exhaustive()
     }
 }
 
@@ -581,6 +600,8 @@ impl State {
                 chat_enabled: Arc::new(AtomicBool::new(false)),   // Database default
                 chat_members: Arc::new(RwLock::new(HashMap::new())),
                 chat_topics: Arc::new(RwLock::new(HashMap::new())),
+                voice_rooms: Arc::new(std::sync::Mutex::new(VoiceRooms::default())),
+                voice_socket: Arc::new(std::sync::RwLock::new(None)),
                 forums_enabled: Arc::new(AtomicBool::new(false)), // Database default
                 forum_viewers: Arc::new(RwLock::new(HashMap::new())),
                 next_chat_message_id: Arc::new(AtomicU32::new(0)),
@@ -794,6 +815,8 @@ impl State {
             chat_enabled: Arc::new(AtomicBool::new(chat_enabled)),
             chat_members: Arc::new(RwLock::new(HashMap::new())),
             chat_topics: Arc::new(RwLock::new(HashMap::new())),
+            voice_rooms: Arc::new(std::sync::Mutex::new(VoiceRooms::default())),
+            voice_socket: Arc::new(std::sync::RwLock::new(None)),
             forums_enabled: Arc::new(AtomicBool::new(forums_enabled)),
             forum_viewers: Arc::new(RwLock::new(HashMap::new())),
             next_chat_message_id: Arc::new(AtomicU32::new(0)),
@@ -2162,6 +2185,7 @@ impl State {
 
         let disconnect_bytes = ServerMessagesEncrypted::Disconnect.to_vec();
         let listener = TcpListener::bind((self.ip, self.port)).await?;
+        let relay_handle = self.open_voice_socket(listener.local_addr()?).await;
         let accept_handle = tokio::spawn(async move {
             while self_clone.serving.load(Ordering::Relaxed) {
                 match listener.accept().await {
@@ -2565,7 +2589,15 @@ impl State {
             }
         });
 
-        accept_handle.await?;
+        let accepted = accept_handle.await;
+        if let Some(relay) = relay_handle {
+            relay.abort();
+        }
+        *self
+            .voice_socket
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        accepted?;
 
         Ok(())
     }
@@ -2672,6 +2704,18 @@ impl State {
 
                 ServerMessagesEncrypted::ChatLeave(room) => {
                     self.chat_leave(user.id, room, &user.display_name).await;
+                }
+
+                ServerMessagesEncrypted::VoiceJoin(room) => {
+                    self.voice_join(room, &user).await;
+                }
+
+                ServerMessagesEncrypted::VoiceLeave => {
+                    self.voice_leave(user.id).await;
+                }
+
+                ServerMessagesEncrypted::VoiceKey { to, sealed } => {
+                    self.voice_key(user.id, to, sealed).await;
                 }
 
                 ServerMessagesEncrypted::ChatSend { room, message } => {
@@ -3025,6 +3069,7 @@ impl State {
         if let Some(pending) = upload {
             let _ = std::fs::remove_file(&pending.temp_path);
         }
+        self.voice_leave(user.id).await;
         self.chat_leave_all(user.id, &user.display_name).await;
         self.forum_leave_all(user.id).await;
         self.dm_file_disconnect(user.id).await;
@@ -3208,6 +3253,7 @@ impl State {
             chat_enabled: self.chat_enabled.load(Ordering::Relaxed),
             forums_enabled: self.forums_enabled.load(Ordering::Relaxed),
             sharing_enabled: self.share_directory.is_some(),
+            voice_enabled: self.voice_enabled(),
         }
     }
 
@@ -3308,6 +3354,7 @@ impl State {
             .await?;
         self.chat_enabled.store(enabled, Ordering::Relaxed);
         if !enabled {
+            self.voice_end(None, "Chat was disabled").await;
             self.chat_members.write().await.clear();
             self.chat_topics.write().await.clear();
         }
@@ -3415,6 +3462,7 @@ impl State {
                 conn.execute("DELETE FROM CHATROOM WHERE id = ?1;", [id])
             })
             .await?;
+        self.voice_end(Some(id), "The chatroom was deleted").await;
         self.chat_members.write().await.remove(&id);
         self.chat_topics.write().await.remove(&id);
         self.broadcast_chatrooms().await;
@@ -4065,9 +4113,15 @@ impl State {
 
         let users = self.room_member_names(room).await;
         let topic = self.chat_topics.read().await.get(&room).cloned();
+        let voice = self.voice_rooms().participants(room);
         self.send_to_connection(
             connection_id,
-            &ClientMessagesEncrypted::ChatJoined { room, users, topic },
+            &ClientMessagesEncrypted::ChatJoined {
+                room,
+                users,
+                topic,
+                voice,
+            },
         )
         .await;
         self.broadcast_to_room(
@@ -4130,6 +4184,247 @@ impl State {
                     display_name: display_name.to_string(),
                 }),
                 None,
+            )
+            .await;
+        }
+    }
+
+    /// Who is in each room's voice
+    fn voice_rooms(&self) -> std::sync::MutexGuard<'_, VoiceRooms> {
+        self.voice_rooms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The media socket's write half and port, if voice is available
+    fn voice_socket(&self) -> Option<(DefaultListenerWrite, u16)> {
+        self.voice_socket
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether chatrooms have voice: chat is on and the media socket is open.
+    #[must_use]
+    pub fn voice_enabled(&self) -> bool {
+        self.chat_enabled() && self.voice_socket().is_some()
+    }
+
+    /// Open the media (UDP) socket on the same address and port as the TCP listener and start
+    /// relaying voice. Without it the server still runs, just without voice, so a failure is
+    /// logged rather than returned.
+    async fn open_voice_socket(&self, addr: SocketAddr) -> Option<tokio::task::JoinHandle<()>> {
+        let listener = match DefaultDatagramListener::bind(addr).await {
+            Ok(listener) => listener,
+            Err(e) => {
+                warn!(
+                    "Voice is unavailable: can't open UDP port {}: {e}",
+                    addr.port()
+                );
+                return None;
+            }
+        };
+        let port = match listener.local_addr() {
+            Ok(local) => local.port(),
+            Err(e) => {
+                warn!("Voice is unavailable: {e}");
+                return None;
+            }
+        };
+        let (read, write) = listener.into_split();
+        *self
+            .voice_socket
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((write.clone(), port));
+        info!("Voice media on UDP port {port}");
+        let state = self.clone();
+        Some(tokio::spawn(async move {
+            state.relay_voice(read, write).await;
+        }))
+    }
+
+    /// Forward every voice packet to the rest of its sender's room, stamped with the sender's
+    /// connection id so it can't be forged.
+    async fn relay_voice(&self, mut read: DefaultListenerRead, write: DefaultListenerWrite) {
+        loop {
+            let (session, mut packet) = match read.recv().await {
+                Ok(received) => received,
+                Err(e) => {
+                    error!("Voice relay stopped: {e}");
+                    break;
+                }
+            };
+            let Some((sender, targets)) = self.voice_rooms().route(session) else {
+                continue;
+            };
+            if !VoicePacket::set_sender(&mut packet, sender) {
+                continue;
+            }
+            for target in targets {
+                // Fails only for a session that hasn't sent its first packet yet.
+                if let Err(e) = write.send(target, &packet).await {
+                    trace!("Voice packet not forwarded: {e}");
+                }
+            }
+        }
+    }
+
+    /// Send a voice event to everyone in a room, in its text chat or its voice, except one
+    /// connection.
+    async fn voice_broadcast(&self, room: u16, event: VoiceEvent, exclude: Option<u16>) {
+        let mut audience: HashSet<u16> = self
+            .chat_members
+            .read()
+            .await
+            .get(&room)
+            .cloned()
+            .unwrap_or_default();
+        audience.extend(self.voice_rooms().connections(room));
+        if let Some(exclude) = exclude {
+            audience.remove(&exclude);
+        }
+        let message = ClientMessagesEncrypted::VoiceActivity(event);
+        for connection in audience {
+            self.send_to_connection(connection, &message).await;
+        }
+    }
+
+    /// Put a client in a room's voice (leaving any other), and give it a fresh media ticket.
+    async fn voice_join(&self, room: u16, user: &ConnectedUser) {
+        let refuse = |reason: &str| ClientMessagesEncrypted::VoiceEnded {
+            room,
+            reason: reason.to_string(),
+        };
+        if !self.chat_enabled() {
+            self.send_to_connection(user.id, &refuse("Chat is disabled on this server"))
+                .await;
+            return;
+        }
+        if !self.can_access_room(room, user.user_id, user.admin).await {
+            self.send_to_connection(user.id, &refuse("You can't join this chatroom"))
+                .await;
+            return;
+        }
+        let Some((socket, port)) = self.voice_socket() else {
+            self.send_to_connection(user.id, &refuse("This server doesn't have voice"))
+                .await;
+            return;
+        };
+
+        let ticket = UdpTicket::generate();
+        if let Err(e) = socket.register(&ticket) {
+            error!("Failed to register a voice session: {e}");
+            self.send_to_connection(user.id, &refuse("The server couldn't start voice"))
+                .await;
+            return;
+        }
+        let (previous, participants) = {
+            let mut rooms = self.voice_rooms();
+            let previous = rooms.join(
+                user.id,
+                VoiceMember {
+                    room,
+                    session: ticket.session_id(),
+                    display_name: user.display_name.clone(),
+                },
+            );
+            let participants: Vec<_> = rooms
+                .participants(room)
+                .into_iter()
+                .filter(|participant| participant.id != user.id)
+                .collect();
+            (previous, participants)
+        };
+        if let Some(previous) = previous {
+            let _ = socket.unregister(previous.session);
+            self.voice_broadcast(
+                previous.room,
+                VoiceEvent::Left {
+                    room: previous.room,
+                    id: user.id,
+                },
+                Some(user.id),
+            )
+            .await;
+        }
+
+        self.send_to_connection(
+            user.id,
+            &ClientMessagesEncrypted::VoiceJoined {
+                room,
+                port,
+                ticket,
+                participants,
+            },
+        )
+        .await;
+        self.voice_broadcast(
+            room,
+            VoiceEvent::Joined {
+                room,
+                participant: conclave_common::voice::VoiceParticipant {
+                    id: user.id,
+                    display_name: user.display_name.clone(),
+                },
+            },
+            Some(user.id),
+        )
+        .await;
+    }
+
+    /// Pass a sealed voice key from one participant to another in the same room's voice. The
+    /// server can't read it; it only checks who it's going to.
+    async fn voice_key(&self, from: u16, to: u16, sealed: Vec<u8>) {
+        if sealed.len() > conclave_common::voice::MAX_SEALED_KEY || from == to {
+            return;
+        }
+        let room = {
+            let rooms = self.voice_rooms();
+            match (rooms.room_of(from), rooms.room_of(to)) {
+                (Some(room), Some(theirs)) if room == theirs => room,
+                _ => return,
+            }
+        };
+        self.send_to_connection(
+            to,
+            &ClientMessagesEncrypted::VoiceKey { from, room, sealed },
+        )
+        .await;
+    }
+
+    /// Take a client out of voice, if it's in a room's, and tell the room.
+    async fn voice_leave(&self, connection_id: u16) {
+        let Some(member) = self.voice_rooms().leave(connection_id) else {
+            return;
+        };
+        if let Some((socket, _)) = self.voice_socket() {
+            let _ = socket.unregister(member.session);
+        }
+        self.voice_broadcast(
+            member.room,
+            VoiceEvent::Left {
+                room: member.room,
+                id: connection_id,
+            },
+            None,
+        )
+        .await;
+    }
+
+    /// Take everyone out of a room's voice (or every room's), telling them why.
+    async fn voice_end(&self, room: Option<u16>, reason: &str) {
+        let removed = self.voice_rooms().clear(room);
+        let socket = self.voice_socket();
+        for (connection, member) in removed {
+            if let Some((socket, _)) = &socket {
+                let _ = socket.unregister(member.session);
+            }
+            self.send_to_connection(
+                connection,
+                &ClientMessagesEncrypted::VoiceEnded {
+                    room: member.room,
+                    reason: reason.to_string(),
+                },
             )
             .await;
         }

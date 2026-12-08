@@ -5,8 +5,10 @@ use crate::files::FileEntry;
 use crate::forum::{ForumPost, ForumThreadInfo, ForumTopic, NewForumPost, NewForumThread};
 use crate::group::GroupTag;
 use crate::group_dm::GroupId;
+use crate::net::udp::UdpTicket;
 use crate::poll::{Poll, PollVote};
 use crate::reaction::ReactionTally;
+use crate::voice::{VoiceEvent, VoiceParticipant};
 
 use std::collections::BTreeMap;
 
@@ -143,6 +145,9 @@ pub struct ServerInformation {
 
     /// Whether the server exposes a shared file directory
     pub sharing_enabled: bool,
+
+    /// Whether chatrooms have voice: chat is enabled and the server has its media (UDP) socket.
+    pub voice_enabled: bool,
 }
 
 /// A chatroom the user is allowed to see and join.
@@ -431,6 +436,23 @@ pub enum ServerMessagesEncrypted {
 
     /// Leave a chatroom by id.
     ChatLeave(u16),
+
+    /// Join a chatroom's voice by room id, leaving any other room's voice. The server answers
+    /// with [`ClientMessagesEncrypted::VoiceJoined`], or an error.
+    VoiceJoin(u16),
+
+    /// Leave whichever room's voice this client is in.
+    VoiceLeave,
+
+    /// Give another participant in the same room's voice this client's key for the audio it
+    /// sends, sealed for them with [`crate::voice::seal_key`]. Relayed as
+    /// [`ClientMessagesEncrypted::VoiceKey`]; the server can't read it.
+    VoiceKey {
+        /// Connection id of the participant it's for
+        to: u16,
+        /// The sealed key, at most [`crate::voice::MAX_SEALED_KEY`] bytes
+        sealed: Vec<u8>,
+    },
 
     /// Post a message to a chatroom.
     ChatSend {
@@ -736,10 +758,48 @@ pub enum ClientMessagesEncrypted {
         users: Vec<String>,
         /// The room's current topic, or `None` if unset
         topic: Option<ChatTopic>,
+        /// Who is in the room's voice
+        voice: Vec<VoiceParticipant>,
     },
 
     /// Live activity within a chatroom the user is a member of.
     ChatActivity(ChatEvent),
+
+    /// This client joined a room's voice: how to connect the media socket, and who is there.
+    VoiceJoined {
+        /// Chatroom id
+        room: u16,
+        /// UDP port of the server's media socket, at the same address as this connection
+        port: u16,
+        /// Keys for the media socket, for this join only
+        ticket: UdpTicket,
+        /// Everyone else already in the room's voice
+        participants: Vec<VoiceParticipant>,
+    },
+
+    /// This client isn't in a room's voice: the server refused a
+    /// [`ServerMessagesEncrypted::VoiceJoin`], or took the client out (the room was deleted, or
+    /// chat disabled). Not sent in answer to [`ServerMessagesEncrypted::VoiceLeave`].
+    VoiceEnded {
+        /// Chatroom id
+        room: u16,
+        /// Why, for showing to the user
+        reason: String,
+    },
+
+    /// Someone joined or left the voice of a room this client is in (in text chat or voice).
+    VoiceActivity(VoiceEvent),
+
+    /// Another participant's key for the audio they send, sealed for this client (see
+    /// [`ServerMessagesEncrypted::VoiceKey`]).
+    VoiceKey {
+        /// Connection id of the participant whose key it is
+        from: u16,
+        /// The room whose voice both are in
+        room: u16,
+        /// The sealed key; open with [`crate::voice::open_key`]
+        sealed: Vec<u8>,
+    },
 
     /// The forum topics this user may access (empty if forums are disabled).
     ForumTopicsResponse(Vec<ForumTopic>),

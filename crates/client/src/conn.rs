@@ -15,8 +15,10 @@ use conclave_common::server::{
     ChatEvent, ChatTopic, ChatroomInfo, ClientMessagesEncrypted, ConnectedUser, GroupKeyDelivery,
     GroupMember, ServerInformation, ServerMessagesEncrypted, UserDetails,
 };
+use conclave_common::voice::{self, VoiceEvent, VoiceKey, VoiceParticipant};
 
 use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::ops::Not;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -42,6 +44,8 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp, ZonedDateTime};
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
+
+use crate::voice::VoiceSession;
 
 /// Maximum time to wait for a request to be written to the server. A stalled or
 /// half-open socket would otherwise hold the connection's write lock forever.
@@ -466,6 +470,10 @@ pub struct ChatRoom {
     pub topic: Option<ChatTopic>,
 }
 
+/// A room whose voice the server let us into while the session starts, and the keys (by
+/// sender) that arrived for it in the meantime.
+type VoiceJoining = (u16, Vec<(u16, VoiceKey)>);
+
 /// Connection information
 #[derive(Clone)]
 pub struct ConclaveConnection {
@@ -604,6 +612,30 @@ pub struct ConclaveConnection {
     /// Process-unique id for this connection, distinguishing it from other
     /// connections (including a second connection to the same server).
     pub(crate) local_id: u16,
+
+    /// The server's address. Voice media goes to the same IP address.
+    pub(crate) server_addr: Option<SocketAddr>,
+
+    /// This connection's voice session, while in a room's voice.
+    pub(crate) voice: Arc<std::sync::Mutex<Option<VoiceSession>>>,
+
+    /// Who is in each room's voice, for the rooms this client is in (text chat or voice). While
+    /// this client is in a room's voice, its list doesn't include this client.
+    pub(crate) voice_rooms: Arc<std::sync::RwLock<HashMap<u16, Vec<VoiceParticipant>>>>,
+
+    /// Why voice last ended or couldn't start, until the user dismisses it.
+    pub(crate) voice_notice: Arc<std::sync::RwLock<Option<String>>>,
+
+    /// Whether the microphone is muted; kept across voice sessions.
+    pub(crate) voice_muted: Arc<AtomicBool>,
+
+    /// The room whose voice the server let us into, while the session is starting, and the
+    /// keys others sent in the meantime (they start sending as soon as we're announced).
+    pub(crate) voice_joining: Arc<std::sync::Mutex<Option<VoiceJoining>>>,
+
+    /// Whether voice uses the microphone and speakers. Off for tests and bots, which use
+    /// [`VoiceSession::send_frame`] and [`VoiceSession::mix`] instead.
+    pub(crate) voice_devices: Arc<AtomicBool>,
 }
 
 impl ConclaveConnection {
@@ -616,6 +648,7 @@ impl ConclaveConnection {
         signing_key: SigningKey,
         own_timezone: Option<i16>,
     ) -> Self {
+        let server_addr = conn.peer_addr().ok();
         let (mut read, write) = conn.into_split();
         let server_info = Arc::new(std::sync::RwLock::new(info));
         let connected_users = Arc::new(std::sync::RwLock::new(Vec::new()));
@@ -663,6 +696,13 @@ impl ConclaveConnection {
             connection_time: Timestamp::now(),
             own_timezone,
             local_id: NEXT_LOCAL_ID.fetch_add(1, Ordering::Relaxed),
+            server_addr,
+            voice: Arc::new(std::sync::Mutex::new(None)),
+            voice_rooms: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            voice_notice: Arc::new(std::sync::RwLock::new(None)),
+            voice_muted: Arc::new(AtomicBool::new(false)),
+            voice_joining: Arc::new(std::sync::Mutex::new(None)),
+            voice_devices: Arc::new(AtomicBool::new(true)),
         };
 
         let conn_clone = conn.clone();
@@ -720,14 +760,50 @@ impl ConclaveConnection {
                             .write()
                             .unwrap_or_else(std::sync::PoisonError::into_inner) = rooms;
                     }
-                    ClientMessagesEncrypted::ChatJoined { room, users, topic } => {
-                        let mut rooms = conn_clone
-                            .chat_rooms
-                            .write()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let entry = rooms.entry(room).or_default();
-                        entry.users = users;
-                        entry.topic = topic;
+                    ClientMessagesEncrypted::ChatJoined {
+                        room,
+                        users,
+                        topic,
+                        voice,
+                    } => {
+                        {
+                            let mut rooms = conn_clone
+                                .chat_rooms
+                                .write()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let entry = rooms.entry(room).or_default();
+                            entry.users = users;
+                            entry.topic = topic;
+                        }
+                        if conn_clone.voice_room() != Some(room) {
+                            conn_clone.set_voice_participants(room, voice);
+                        }
+                    }
+                    ClientMessagesEncrypted::VoiceJoined {
+                        room,
+                        port,
+                        ticket,
+                        participants,
+                    } => {
+                        conn_clone.set_voice_participants(room, participants);
+                        *conn_clone
+                            .voice_joining
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some((room, Vec::new()));
+                        let conn = conn_clone.clone();
+                        tokio::spawn(async move {
+                            conn.start_voice(room, port, ticket).await;
+                        });
+                    }
+                    ClientMessagesEncrypted::VoiceEnded { room, reason } => {
+                        conn_clone.end_voice(room, Some(reason));
+                    }
+                    ClientMessagesEncrypted::VoiceActivity(event) => {
+                        conn_clone.apply_voice_event(event);
+                    }
+                    ClientMessagesEncrypted::VoiceKey { from, room, sealed } => {
+                        conn_clone.receive_voice_key(from, room, &sealed);
                     }
                     ClientMessagesEncrypted::ChatActivity(event) => {
                         conn_clone.apply_chat_event(event);
@@ -1040,6 +1116,8 @@ impl ConclaveConnection {
                     x => tracing::warn!("Received unexpected encrypted message: {x:?}"),
                 }
             }
+            // Voice can't outlive the connection that set it up.
+            conn_clone.drop_voice();
         });
 
         conn.listen_handle = Arc::new(reader);
@@ -2833,6 +2911,12 @@ impl ConclaveConnection {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&room);
+        if self.voice_room() != Some(room) {
+            self.voice_rooms
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&room);
+        }
         self.send_request(&ServerMessagesEncrypted::ChatLeave(room).to_vec())
             .await
     }
@@ -3694,12 +3778,344 @@ impl ConclaveConnection {
             .then(|| Timestamp::now() - self.connection_time)
     }
 
+    // ── Voice ─────────────────────────────────────────────────────────────
+
+    /// Join a chatroom's voice, leaving any other room's. Voice starts once the server answers;
+    /// if it refuses, [`Self::voice_notice`] says why.
+    ///
+    /// # Errors
+    ///
+    /// Network errors are possible.
+    pub async fn voice_join(&self, room: u16) -> Result<()> {
+        self.clear_voice_notice();
+        self.send_request(&ServerMessagesEncrypted::VoiceJoin(room).to_vec())
+            .await
+    }
+
+    /// Leave voice.
+    ///
+    /// # Errors
+    ///
+    /// Network errors are possible.
+    pub async fn voice_leave(&self) -> Result<()> {
+        self.voice_joining
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(room) = self.voice_room() {
+            self.end_voice(room, None);
+        }
+        self.send_request(&ServerMessagesEncrypted::VoiceLeave.to_vec())
+            .await
+    }
+
+    /// The room whose voice this client is in, once connected
+    #[must_use]
+    pub fn voice_room(&self) -> Option<u16> {
+        self.with_voice(VoiceSession::room)
+    }
+
+    /// Run something with the voice session, if there is one
+    pub fn with_voice<R>(&self, f: impl FnOnce(&VoiceSession) -> R) -> Option<R> {
+        self.voice
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(f)
+    }
+
+    /// Who is in a room's voice, apart from this client
+    #[must_use]
+    pub fn voice_participants(&self, room: u16) -> Vec<VoiceParticipant> {
+        self.voice_rooms
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&room)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Whether the microphone is muted
+    #[must_use]
+    pub fn voice_muted(&self) -> bool {
+        self.voice_muted.load(Ordering::Relaxed)
+    }
+
+    /// Mute or unmute the microphone, now and in later voice sessions
+    pub fn set_voice_muted(&self, muted: bool) {
+        self.voice_muted.store(muted, Ordering::Relaxed);
+        self.with_voice(|voice| voice.set_muted(muted));
+    }
+
+    /// Whether to use the microphone and speakers for voice. On by default; tests and bots turn
+    /// it off and use [`VoiceSession::send_frame`] and [`VoiceSession::mix`].
+    pub fn set_voice_devices(&self, enabled: bool) {
+        self.voice_devices.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Why voice last ended or couldn't start, or a problem with the audio devices
+    #[must_use]
+    pub fn voice_notice(&self) -> Option<String> {
+        self.voice_notice
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Dismiss [`Self::voice_notice`]
+    pub fn clear_voice_notice(&self) {
+        *self
+            .voice_notice
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    fn set_voice_notice(&self, notice: String) {
+        *self
+            .voice_notice
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(notice);
+    }
+
+    fn set_voice_participants(&self, room: u16, participants: Vec<VoiceParticipant>) {
+        self.voice_rooms
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(room, participants);
+    }
+
+    /// Open the media socket after the server let us into a room's voice
+    async fn start_voice(
+        &self,
+        room: u16,
+        port: u16,
+        ticket: conclave_common::net::udp::UdpTicket,
+    ) {
+        let Some(server) = self.server_addr else {
+            self.set_voice_notice("Voice needs the server's address, which is unknown".into());
+            let _ = self.voice_leave().await;
+            return;
+        };
+        let devices = self.voice_devices.load(Ordering::Relaxed);
+        match VoiceSession::start(SocketAddr::new(server.ip(), port), &ticket, room, devices).await
+        {
+            Ok(session) => {
+                session.set_muted(self.voice_muted());
+                if !session.device_problems().is_empty() {
+                    self.set_voice_notice(session.device_problems().join("\n"));
+                }
+                let keys = session.shareable_keys();
+                {
+                    // Keys that arrived while starting. Taken under the session lock so none
+                    // can slip between the two.
+                    let mut voice = self
+                        .voice
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut joining = self
+                        .voice_joining
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match joining.take() {
+                        Some((joining, early)) if joining == room => {
+                            for (from, key) in early {
+                                session.add_peer_key(from, key);
+                            }
+                        }
+                        // Left, or moved to another room, while this was starting.
+                        other => {
+                            *joining = other;
+                            return;
+                        }
+                    }
+                    // Replacing a previous session (another room) ends it.
+                    *voice = Some(session);
+                }
+                // Everyone already here needs our key to hear us. (Anyone joining from now on
+                // gets it when their arrival is announced.)
+                for participant in self.voice_participants(room) {
+                    self.send_voice_keys(room, participant.id, &keys).await;
+                }
+            }
+            Err(e) => {
+                self.voice_joining
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                tracing::error!("Voice failed to start: {e}");
+                self.set_voice_notice(format!("Voice failed to start: {e}"));
+                let _ = self.voice_leave().await;
+            }
+        }
+    }
+
+    /// Stop voice in a room, if that's where this client is, and forget the room's participants
+    /// unless it's also in the room's text chat.
+    fn end_voice(&self, room: u16, reason: Option<String>) {
+        {
+            let mut joining = self
+                .voice_joining
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if joining
+                .as_ref()
+                .is_some_and(|(joining, _)| *joining == room)
+            {
+                *joining = None;
+            }
+        }
+        if self.voice_room() == Some(room) {
+            self.drop_voice();
+        }
+        let in_chat = self
+            .chat_rooms
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&room);
+        if !in_chat {
+            self.voice_rooms
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&room);
+        }
+        if let Some(reason) = reason {
+            self.set_voice_notice(reason);
+        }
+    }
+
+    /// Drop the voice session, closing the microphone, speakers and media socket
+    fn drop_voice(&self) {
+        // Take it out first so the lock isn't held while the audio thread shuts down.
+        let session = self
+            .voice
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(session);
+    }
+
+    /// Seal our voice keys for one other participant and send them
+    async fn send_voice_keys(&self, room: u16, to: u16, keys: &[VoiceKey]) {
+        let Some(pairwise) = self.peer_shared_key(to) else {
+            tracing::warn!("No identity key for voice participant {to}; they won't hear us");
+            return;
+        };
+        for key in keys {
+            let sealed = voice::seal_key(&pairwise, room, key);
+            if let Err(e) = self
+                .send_request(&ServerMessagesEncrypted::VoiceKey { to, sealed }.to_vec())
+                .await
+            {
+                tracing::warn!("Failed to send a voice key: {e}");
+            }
+        }
+    }
+
+    /// Another participant gave us their voice key
+    fn receive_voice_key(&self, from: u16, room: u16, sealed: &[u8]) {
+        let Some(pairwise) = self.peer_shared_key(from) else {
+            tracing::warn!("Voice key from {from}, whose identity key is unknown");
+            return;
+        };
+        let key = match voice::open_key(&pairwise, room, sealed) {
+            Ok(key) => key,
+            Err(e) => {
+                tracing::warn!("Unusable voice key from {from}: {e}");
+                return;
+            }
+        };
+        let voice = self
+            .voice
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut joining = self
+            .voice_joining
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match (voice.as_ref(), joining.as_mut()) {
+            (_, Some((joining, early))) if *joining == room => early.push((from, key)),
+            (Some(session), _) if session.room() == room => session.add_peer_key(from, key),
+            _ => {}
+        }
+    }
+
+    /// Someone joined or left a room's voice
+    fn apply_voice_event(&self, event: VoiceEvent) {
+        let in_voice = |room| self.voice_room() == Some(room);
+        // Keys to hand out: a newcomer needs ours; when someone leaves we switch to a new one
+        // the leaver doesn't have, for everyone who remains.
+        match &event {
+            VoiceEvent::Joined { room, participant } if in_voice(*room) => {
+                if let Some(keys) = self.with_voice(VoiceSession::shareable_keys) {
+                    let (conn, room, to) = (self.clone(), *room, participant.id);
+                    tokio::spawn(async move { conn.send_voice_keys(room, to, &keys).await });
+                }
+            }
+            VoiceEvent::Left { room, id } if in_voice(*room) => {
+                if let Some(key) = self.with_voice(|session| {
+                    session.remove_participant(*id);
+                    session.rotate_key()
+                }) {
+                    let remaining: Vec<u16> = self
+                        .voice_participants(*room)
+                        .iter()
+                        .map(|p| p.id)
+                        .filter(|p| p != id)
+                        .collect();
+                    let (conn, room) = (self.clone(), *room);
+                    tokio::spawn(async move {
+                        let keys = [key];
+                        for to in remaining {
+                            conn.send_voice_keys(room, to, &keys).await;
+                        }
+                    });
+                }
+            }
+            _ => {}
+        }
+
+        let (room, line) = match event {
+            VoiceEvent::Joined { room, participant } => {
+                let line = format!("{} joined voice", participant.display_name);
+                let mut rooms = self
+                    .voice_rooms
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let list = rooms.entry(room).or_default();
+                list.retain(|p| p.id != participant.id);
+                list.push(participant);
+                (room, line)
+            }
+            VoiceEvent::Left { room, id } => {
+                let mut rooms = self
+                    .voice_rooms
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let list = rooms.entry(room).or_default();
+                let Some(index) = list.iter().position(|p| p.id == id) else {
+                    return;
+                };
+                let left = list.remove(index);
+                (room, format!("{} left voice", left.display_name))
+            }
+        };
+        if let Some(chat) = self
+            .chat_rooms
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&room)
+        {
+            chat.lines.push(ChatLine::System(line));
+        }
+    }
+
     /// Send a disconnect message to the server and close the connection.
     ///
     /// # Errors
     ///
     /// Network errors are possible
     pub async fn disconnect(&self) -> Result<()> {
+        self.drop_voice();
         let request = ServerMessagesEncrypted::Disconnect.to_vec();
         let result = self.send_request(&request).await;
         self.listen_handle.abort();

@@ -40,6 +40,9 @@ pub mod forum;
 /// Group labels shown alongside whatever a group restricts.
 pub mod group;
 
+/// Voice chat in chatrooms: membership events and the media packet format
+pub mod voice;
+
 /// Polls: a question, a handful of options, and an anonymous tally
 pub mod poll;
 
