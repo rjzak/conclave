@@ -25,7 +25,6 @@ async-sqlite = { workspace = true, features = ["bundled", "fallible_uint"] }
 base64 = { workspace = true, features = ["alloc"] }
 clap = { workspace = true, features = ["color", "derive", "help", "std", "string", "suggestions"] }
 dialoguer = { workspace = true, features = ["password"] }
-ed25519-dalek = { workspace = true, features = ["serde"] }
 eframe = { workspace = true, features = ["accesskit", "default_fonts", "system_fonts", "wayland", "wgpu", "x11"], optional = true }
 futures = { workspace = true, features = ["executor"] }
 hex = { workspace = true, features = ["alloc", "std"] }

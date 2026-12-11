@@ -28,6 +28,9 @@ pub mod pqc;
 /// End-to-end encryption for direct messages between users
 pub mod dm;
 
+/// Server and user identity keys
+pub mod identity;
+
 /// End-to-end encryption for group direct messages
 pub mod group_dm;
 

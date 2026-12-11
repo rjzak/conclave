@@ -6,7 +6,7 @@
 //! administrators and gated by group membership, like chatrooms. A thread has a
 //! subject and a tree of posts: the opening post has no parent, and every reply
 //! names the post it replies to. Posts may optionally be signed by the author's
-//! ed25519 identity key so other users can verify authorship.
+//! ML-DSA identity key so other users can verify authorship.
 //!
 //! Posts also carry reactions — emoji other readers put on them — which are
 //! stored with the post and arrive with it; see [`crate::reaction`].
@@ -16,11 +16,11 @@
 //! and the same anonymous tally could be asked somewhere else later.
 
 use crate::group::GroupTag;
-use crate::net::tcp::{SigningKey, VerifyingKey};
+use crate::identity::{IdentityKey, UserSecret};
 use crate::poll::NewPoll;
 use crate::reaction::ReactionTally;
 
-use ed25519_dalek::{Signature, Signer, Verifier};
+use crate::pqc::{MlDsaSignature, Signer, Verifier};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -73,24 +73,24 @@ pub struct ForumThreadInfo {
     pub has_poll: bool,
 }
 
-/// An ed25519 signature over a post body, plus the signer's public key.
+/// An ML-DSA signature over a post body, plus the signer's public key.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ForumSignature {
-    /// Signer's ed25519 public key (compressed, 32 bytes)
-    pub public_key: [u8; 32],
+    /// Signer's ML-DSA public key
+    pub public_key: IdentityKey,
 
-    /// Signature over the post body's UTF-8 bytes (64 bytes)
+    /// Signature over the post body's UTF-8 bytes
     pub signature: Vec<u8>,
 }
 
 impl ForumSignature {
     /// Sign a post body with the author's identity key.
     #[must_use]
-    pub fn sign(signing_key: &SigningKey, body: &str) -> Self {
-        let signature = signing_key.sign(body.as_bytes());
+    pub fn sign(identity: &UserSecret, body: &str) -> Self {
+        let signature = identity.signing().sign(body.as_bytes());
         Self {
-            public_key: signing_key.verifying_key().to_bytes(),
-            signature: signature.to_bytes().to_vec(),
+            public_key: identity.public().signing.clone(),
+            signature: signature.encode().to_vec(),
         }
     }
 
@@ -98,13 +98,13 @@ impl ForumSignature {
     /// key or signature bytes are malformed, or if verification fails.
     #[must_use]
     pub fn verify(&self, body: &str) -> bool {
-        let Ok(verifying_key) = VerifyingKey::from_bytes(&self.public_key) else {
+        let Ok(signature) = MlDsaSignature::try_from(self.signature.as_slice()) else {
             return false;
         };
-        let Ok(signature) = Signature::from_slice(&self.signature) else {
-            return false;
-        };
-        verifying_key.verify(body.as_bytes(), &signature).is_ok()
+        self.public_key
+            .verifying_key()
+            .verify(body.as_bytes(), &signature)
+            .is_ok()
     }
 }
 

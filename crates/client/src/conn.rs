@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use conclave_common::dm::{self, DmPayload};
+use conclave_common::dm::{self, DmPayload, PairOffer};
 use conclave_common::files::{DirAcl, FileEntry, ShareInfo};
 use conclave_common::forum::{
     ForumPost, ForumSignature, ForumThreadInfo, ForumTopic, NewForumPost, NewForumThread,
@@ -8,7 +8,8 @@ use conclave_common::forum::{
 use conclave_common::group_dm::{
     self, GroupId, GroupKey, GroupMessageRef, GroupPayload, MAX_GROUP_MEMBERS,
 };
-use conclave_common::net::tcp::{DefaultEncryptedStream, EncryptedWrite, SigningKey, VerifyingKey};
+use conclave_common::identity::{UserKey, UserSecret};
+use conclave_common::net::tcp::{DefaultEncryptedStream, EncryptedWrite};
 use conclave_common::poll::{NewPoll, Poll, PollVote};
 use conclave_common::reaction::{ReactionTally, normalize_emoji, tally_reactions};
 use conclave_common::server::{
@@ -42,14 +43,18 @@ use conclave_common::admin::server::{
 use conclave_common::tracker::{Tracker, TrackerWithKey};
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp, ZonedDateTime};
-use tokio::sync::RwLock;
+use tokio::sync::{Notify, RwLock};
 use tokio::task::JoinHandle;
 
+use crate::pairing::PairKeys;
 use crate::voice::VoiceSession;
 
 /// Maximum time to wait for a request to be written to the server. A stalled or
 /// half-open socket would otherwise hold the connection's write lock forever.
 const SEND_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(10);
+
+/// How long to wait for another user to answer an offer to set up the key shared with them
+const PAIRING_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(10);
 
 /// One emoji one person put on a chat message, as this client saw it happen.
 ///
@@ -594,9 +599,15 @@ pub struct ConclaveConnection {
     /// has something to name. Conversations are not kept, so neither are these.
     pub(crate) next_dm_id: Arc<AtomicU32>,
 
-    /// This client's ed25519 identity key, used to derive the shared key for
-    /// end-to-end encrypted direct messages.
-    pub(crate) signing_key: Arc<SigningKey>,
+    /// This client's identity: its ML-DSA key signs posts, group messages and key exchange
+    /// offers, and its ML-KEM key is what other users set up end-to-end keys with.
+    pub(crate) identity: Arc<UserSecret>,
+
+    /// The end-to-end key shared with each other user (see [`crate::pairing`]).
+    pub(crate) pairs: Arc<std::sync::Mutex<PairKeys>>,
+
+    /// Woken whenever an exchange in [`Self::pairs`] finishes, for those waiting on one
+    pub(crate) pairs_changed: Arc<Notify>,
 
     /// Join handle for the task which listens for messages from the server
     pub(crate) listen_handle: Arc<JoinHandle<()>>,
@@ -645,7 +656,7 @@ impl ConclaveConnection {
         conn: DefaultEncryptedStream,
         info: ServerInformation,
         display_name: &str,
-        signing_key: SigningKey,
+        identity: UserSecret,
         own_timezone: Option<i16>,
     ) -> Self {
         let server_addr = conn.peer_addr().ok();
@@ -689,7 +700,9 @@ impl ConclaveConnection {
             incoming_files: Arc::new(std::sync::RwLock::new(HashMap::new())),
             next_transfer_id: Arc::new(AtomicU32::new(0)),
             next_dm_id: Arc::new(AtomicU32::new(0)),
-            signing_key: Arc::new(signing_key),
+            identity: Arc::new(identity),
+            pairs: Arc::new(std::sync::Mutex::new(PairKeys::default())),
+            pairs_changed: Arc::new(Notify::new()),
             listen_handle: Arc::new(tokio::spawn(tokio::time::sleep(
                 tokio::time::Duration::from_millis(1),
             ))),
@@ -743,10 +756,22 @@ impl ConclaveConnection {
                     }
                     ClientMessagesEncrypted::ListConnectedUsersResponse(users) => {
                         conn_clone
+                            .pairs
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .keep_only(|id, identity| {
+                                users
+                                    .iter()
+                                    .any(|user| user.id == id && user.identity == *identity)
+                            });
+                        conn_clone
                             .connected_users
                             .write()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .clone_from(&users);
+                    }
+                    ClientMessagesEncrypted::PairOffered { from, offer } => {
+                        conn_clone.receive_pair_offer(from, &offer).await;
                     }
                     ClientMessagesEncrypted::UserDetailsResponse(details) => {
                         *conn_clone
@@ -1179,10 +1204,10 @@ impl ConclaveConnection {
             .clone()
     }
 
-    /// This client's own identity key, as the other users on the server see it.
+    /// This client's own public keys, as the other users on the server see them.
     #[must_use]
-    pub fn my_public_key(&self) -> [u8; 32] {
-        self.signing_key.verifying_key().to_bytes()
+    pub fn my_identity(&self) -> UserKey {
+        self.identity.public().clone()
     }
 
     /// This client's own connection id, found by its identity key in the user
@@ -1193,12 +1218,12 @@ impl ConclaveConnection {
     /// display name, but not a key.
     #[must_use]
     pub fn my_connection_id(&self) -> Option<u16> {
-        let me = self.my_public_key();
+        let me = self.identity.public();
         self.connected_users
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
-            .find(|user| user.public_key == me)
+            .find(|user| user.identity == *me)
             .map(|user| user.id)
     }
 
@@ -1452,25 +1477,93 @@ impl ConclaveConnection {
             .push(message);
     }
 
-    /// The identity public key `peer` presented, if they are still connected.
-    fn peer_public_key(&self, peer: u16) -> Option<[u8; 32]> {
+    /// The public keys `peer` has, if they are still connected.
+    fn peer_identity(&self, peer: u16) -> Option<UserKey> {
         self.connected_users
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .find(|user| user.id == peer)
-            .map(|user| user.public_key)
+            .map(|user| user.identity.clone())
     }
 
-    /// `peer`'s identity key parsed into a [`VerifyingKey`], if usable.
-    fn peer_verifying_key(&self, peer: u16) -> Option<VerifyingKey> {
-        VerifyingKey::from_bytes(&self.peer_public_key(peer)?).ok()
-    }
-
-    /// A hex fingerprint of `peer`'s identity key, for out-of-band verification.
+    /// A hex fingerprint of `peer`'s keys, for out-of-band verification.
     #[must_use]
     pub fn peer_key_fingerprint(&self, peer: u16) -> Option<String> {
-        self.peer_public_key(peer).as_ref().map(dm::fingerprint)
+        self.peer_identity(peer)
+            .map(|identity| identity.fingerprint())
+    }
+
+    /// The key shared with `peer`, setting it up first if there isn't one yet. `None` if they
+    /// have left, or didn't answer in time.
+    async fn pairwise_key(&self, peer: u16) -> Option<[u8; 32]> {
+        let identity = self.peer_identity(peer)?;
+        let deadline = tokio::time::Instant::now() + PAIRING_TIMEOUT;
+        loop {
+            // Listen before looking, so an answer arriving in between isn't missed.
+            let changed = self.pairs_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+
+            let offer = {
+                let mut pairs = self
+                    .pairs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(key) = pairs.key(peer, &identity) {
+                    return Some(key);
+                }
+                match pairs.start(&self.identity, peer, &identity) {
+                    Ok(offer) => offer,
+                    Err(e) => {
+                        tracing::warn!("Can't set up a key with user {peer}: {e}");
+                        return None;
+                    }
+                }
+            };
+            if let Some(offer) = offer
+                && let Err(e) = self.send_pair_offer(peer, offer).await
+            {
+                tracing::warn!("Failed to send a key exchange offer to user {peer}: {e}");
+            }
+
+            if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                tracing::warn!("User {peer} didn't answer the key exchange in time");
+                self.pairs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .abandon(peer, &identity);
+                return None;
+            }
+        }
+    }
+
+    /// Send `peer` an offer for the key the two of us share
+    async fn send_pair_offer(&self, peer: u16, offer: PairOffer) -> Result<()> {
+        self.send_request(&ServerMessagesEncrypted::PairOffer { to: peer, offer }.to_vec())
+            .await
+    }
+
+    /// Take an offer from `peer` for the key we share, answering it if it needs an answer
+    async fn receive_pair_offer(&self, peer: u16, offer: &PairOffer) {
+        let Some(identity) = self.peer_identity(peer) else {
+            return;
+        };
+        let reply = self
+            .pairs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .receive(&self.identity, peer, &identity, offer);
+        self.pairs_changed.notify_waiters();
+        match reply {
+            Ok(Some(reply)) => {
+                if let Err(e) = self.send_pair_offer(peer, reply).await {
+                    tracing::warn!("Failed to answer the key exchange offer from user {peer}: {e}");
+                }
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!("Rejected a key exchange offer from user {peer}: {e}"),
+        }
     }
 
     /// Drain the peers whose inbound direct message should open a window. Empty
@@ -1526,9 +1619,10 @@ impl ConclaveConnection {
     /// error. There is deliberately no plaintext fallback: a message that cannot
     /// be encrypted is not sent at all.
     pub async fn send_dm(&self, peer: u16, message: String) -> Result<()> {
-        let Some(shared) = self.peer_shared_key(peer) else {
+        let Some(shared) = self.pairwise_key(peer).await else {
             let reason =
-                "That user is no longer connected, so the message cannot be encrypted to them"
+                "There's no key shared with that user (they may have left), so the message \
+                 cannot be encrypted to them"
                     .to_string();
             self.push_dm(peer, DmMessage::entry(true, DmBody::Notice(reason.clone())));
             return Err(anyhow!(reason));
@@ -1566,8 +1660,11 @@ impl ConclaveConnection {
         add: bool,
     ) -> Result<()> {
         let emoji = normalize_emoji(emoji)?;
-        let shared = self.peer_shared_key(peer).ok_or_else(|| {
-            anyhow!("That user is no longer connected, so the reaction cannot be encrypted to them")
+        let shared = self.pairwise_key(peer).await.ok_or_else(|| {
+            anyhow!(
+                "There's no key shared with that user (they may have left), so the reaction \
+                 cannot be encrypted to them"
+            )
         })?;
         // Shown straight away, as with a message.
         self.apply_dm_reaction(peer, message, from_me, emoji.clone(), add, true);
@@ -1648,25 +1745,27 @@ impl ConclaveConnection {
 
     /// Seal a group's key and current name for each of `peers`, with the key
     /// shared with each.
-    fn group_key_deliveries(
+    async fn group_key_deliveries(
         &self,
         group: GroupId,
         key: &GroupKey,
         name: Option<&str>,
         peers: &[u16],
     ) -> Result<Vec<GroupKeyDelivery>> {
-        peers
-            .iter()
-            .map(|&peer| {
-                let shared = self.peer_shared_key(peer).ok_or_else(|| {
-                    anyhow!("A user you invited is no longer connected, so the group's key cannot be encrypted to them")
-                })?;
-                Ok(GroupKeyDelivery {
-                    to: peer,
-                    key: group_dm::seal_key(&shared, group, key, name),
-                })
-            })
-            .collect()
+        let mut deliveries = Vec::with_capacity(peers.len());
+        for &peer in peers {
+            let shared = self.pairwise_key(peer).await.ok_or_else(|| {
+                anyhow!(
+                    "There's no key shared with a user you invited (they may have left), so the \
+                     group's key cannot be encrypted to them"
+                )
+            })?;
+            deliveries.push(GroupKeyDelivery {
+                to: peer,
+                key: group_dm::seal_key(&shared, group, key, name),
+            });
+        }
+        Ok(deliveries)
     }
 
     /// Start a group conversation with `peers`, optionally named, generating its
@@ -1701,7 +1800,9 @@ impl ConclaveConnection {
 
         let group = group_dm::new_group_id();
         let key = GroupKey::generate();
-        let invites = self.group_key_deliveries(group, &key, name.as_deref(), &peers)?;
+        let invites = self
+            .group_key_deliveries(group, &key, name.as_deref(), &peers)
+            .await?;
         self.groups
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1746,12 +1847,14 @@ impl ConclaveConnection {
         if peers.is_empty() {
             return Ok(());
         }
-        let invites = self.group_key_deliveries(
-            group,
-            &conversation.key,
-            conversation.name.as_deref(),
-            &peers,
-        )?;
+        let invites = self
+            .group_key_deliveries(
+                group,
+                &conversation.key,
+                conversation.name.as_deref(),
+                &peers,
+            )
+            .await?;
         self.send_request(&ServerMessagesEncrypted::GroupInvite { group, invites }.to_vec())
             .await
     }
@@ -1818,7 +1921,7 @@ impl ConclaveConnection {
         key: &GroupKey,
         payload: &GroupPayload,
     ) -> Result<()> {
-        let payload = group_dm::seal(key, group, &self.signing_key, payload);
+        let payload = group_dm::seal(key, group, self.identity.signing(), payload);
         self.send_request(&ServerMessagesEncrypted::GroupMessage { group, payload }.to_vec())
             .await
     }
@@ -1991,9 +2094,9 @@ impl ConclaveConnection {
         };
         let name = conversation.member_name(from);
         let opened = self
-            .peer_verifying_key(from)
+            .peer_identity(from)
             .ok_or_else(|| anyhow!("unknown sender"))
-            .and_then(|sender| group_dm::open(&conversation.key, group, &sender, sealed));
+            .and_then(|sender| group_dm::open(&conversation.key, group, &sender.signing, sealed));
         match opened {
             Ok(GroupPayload::Text { id, text }) => {
                 self.push_group_line(group, GroupLine::said(from, name, id, text));
@@ -2116,10 +2219,15 @@ impl ConclaveConnection {
         }
     }
 
-    /// The end-to-end key shared with `peer`, if they are still connected.
+    /// The end-to-end key already agreed with `peer`, for opening what they send. Anything they
+    /// send under it comes after their half of the exchange, which this client has handled by
+    /// then.
     fn peer_shared_key(&self, peer: u16) -> Option<[u8; 32]> {
-        self.peer_verifying_key(peer)
-            .map(|their_key| dm::shared_key(&self.signing_key, &their_key))
+        let identity = self.peer_identity(peer)?;
+        self.pairs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .key(peer, &identity)
     }
 
     /// Record an inbound file offer and surface the conversation so the user can
@@ -2355,8 +2463,9 @@ impl ConclaveConnection {
         // A file is only ever sent end-to-end encrypted. Once the peer has left
         // there is no key to encrypt to, so the offer is refused here rather
         // than falling back to handing the file to the server.
-        let Some(shared) = self.peer_shared_key(peer) else {
-            let reason = "That user is no longer connected, so a file cannot be encrypted to them"
+        let Some(shared) = self.pairwise_key(peer).await else {
+            let reason = "There's no key shared with that user (they may have left), so a file \
+                          cannot be encrypted to them"
                 .to_string();
             self.record_notice(peer, group, true, reason.clone());
             return Err(anyhow!(reason));
@@ -2570,12 +2679,11 @@ impl ConclaveConnection {
             .path
             .clone()
             .ok_or_else(|| anyhow!("The file to send is no longer known"))?;
-        // Derived once: the shared key costs a scalar multiplication, and every
-        // chunk of the file uses the same one. The peer had a key when the offer
-        // went out; if they have somehow lost one since, the file is not sent.
-        let shared = self
-            .peer_shared_key(transfer.peer)
-            .ok_or_else(|| anyhow!("That user has no identity key to encrypt the file to"))?;
+        // Every chunk of the file uses the same key. There was one when the offer went out; if
+        // the peer has somehow lost it since, the file is not sent.
+        let shared = self.peer_shared_key(transfer.peer).ok_or_else(|| {
+            anyhow!("There's no key shared with that user to encrypt the file to")
+        })?;
 
         let mut file = std::fs::File::open(&source)
             .map_err(|e| anyhow!("Cannot read {}: {e}", source.display()))?;
@@ -3088,7 +3196,7 @@ impl ConclaveConnection {
         if let Some(poll) = &poll {
             poll.validate()?;
         }
-        let signature = sign.then(|| ForumSignature::sign(&self.signing_key, &body));
+        let signature = sign.then(|| ForumSignature::sign(&self.identity, &body));
         self.send_request(
             &ServerMessagesEncrypted::ForumNewThread(NewForumThread {
                 topic,
@@ -3134,7 +3242,7 @@ impl ConclaveConnection {
         markdown: bool,
         sign: bool,
     ) -> Result<()> {
-        let signature = sign.then(|| ForumSignature::sign(&self.signing_key, &body));
+        let signature = sign.then(|| ForumSignature::sign(&self.identity, &body));
         self.send_request(
             &ServerMessagesEncrypted::ForumNewPost(NewForumPost {
                 thread,
@@ -3996,7 +4104,7 @@ impl ConclaveConnection {
 
     /// Seal our voice keys for one other participant and send them
     async fn send_voice_keys(&self, room: u16, to: u16, keys: &[VoiceKey]) {
-        let Some(pairwise) = self.peer_shared_key(to) else {
+        let Some(pairwise) = self.pairwise_key(to).await else {
             tracing::warn!("No identity key for voice participant {to}; they won't hear us");
             return;
         };

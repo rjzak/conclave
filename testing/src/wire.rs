@@ -23,7 +23,8 @@ use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use conclave_common::pqc::{
-    ML_DSA_SIGNATURE_BYTES, ML_KEM_CIPHERTEXT_BYTES, ML_KEM_PUBLIC_KEY_BYTES,
+    ML_DSA_PUBLIC_KEY_BYTES, ML_DSA_SIGNATURE_BYTES, ML_KEM_CIPHERTEXT_BYTES,
+    ML_KEM_PUBLIC_KEY_BYTES,
 };
 use conclave_common::server::unencrypted::{ClientToServer, ServerToClient};
 use conclave_common::tracker::TrackerProtocol;
@@ -55,8 +56,8 @@ const TAG: usize = 16;
 /// `conclave_common::net`, so mirrored here.
 const USE_CLIENT_KEY: u8 = 1;
 
-/// Ed25519 verifying key and signature, sent after the flag when it is set.
-const CLIENT_AUTH: usize = 32 + 64;
+/// ML-DSA verifying key and signature, sent after the flag when it is set.
+const CLIENT_AUTH: usize = ML_DSA_PUBLIC_KEY_BYTES + ML_DSA_SIGNATURE_BYTES;
 
 /// ML-DSA signature the server sends after the ML-KEM ciphertext.
 const SERVER_SIGNATURE: usize = ML_DSA_SIGNATURE_BYTES;

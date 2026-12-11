@@ -277,7 +277,7 @@ struct KeyGrant {
 }
 
 /// The key that seals voice keys between two people, derived from their one-to-one key
-/// ([`dm::shared_key`]).
+/// (see [`dm`]).
 fn grant_key(pairwise: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     let hkdf = Hkdf::<Sha384>::new(None, pairwise);
     let mut key = Zeroizing::new([0u8; 32]);
@@ -287,7 +287,7 @@ fn grant_key(pairwise: &[u8; 32]) -> Zeroizing<[u8; 32]> {
 }
 
 /// Seal a voice key for one other participant, with the key the sender shares with them
-/// one-to-one ([`dm::shared_key`]).
+/// one-to-one (see [`dm`]).
 ///
 /// # Panics
 ///
@@ -318,7 +318,7 @@ pub fn open_key(pairwise: &[u8; 32], room: u16, sealed: &[u8]) -> Result<VoiceKe
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::tcp::random_keypair;
+    use crate::identity::UserSecret;
 
     #[test]
     fn packets_round_trip() {
@@ -372,20 +372,22 @@ mod tests {
 
     #[test]
     fn keys_are_sealed_for_one_person_and_room() {
-        let (ada, ada_public) = random_keypair();
-        let (grace, grace_public) = random_keypair();
-        let (eve, _) = random_keypair();
+        let ada = UserSecret::generate();
+        let grace = UserSecret::generate();
+        let eve = UserSecret::generate();
+        let ada_grace = dm::test_pair(&ada, &grace);
+        let ada_eve = dm::test_pair(&ada, &eve);
         let key = VoiceKey::generate(4);
 
-        let sealed = seal_key(&dm::shared_key(&ada, &grace_public), 1, &key);
-        let opened = open_key(&dm::shared_key(&grace, &ada_public), 1, &sealed).unwrap();
+        let sealed = seal_key(&ada_grace, 1, &key);
+        let opened = open_key(&ada_grace, 1, &sealed).unwrap();
         assert_eq!(opened.id(), 4);
         assert_eq!(opened.key, key.key);
 
-        assert!(open_key(&dm::shared_key(&grace, &ada_public), 2, &sealed).is_err());
-        assert!(open_key(&dm::shared_key(&eve, &ada_public), 1, &sealed).is_err());
+        assert!(open_key(&ada_grace, 2, &sealed).is_err());
+        assert!(open_key(&ada_eve, 1, &sealed).is_err());
         // Nor is it readable as a direct message.
-        assert!(dm::decrypt(&dm::shared_key(&grace, &ada_public), &sealed).is_err());
+        assert!(dm::decrypt(&ada_grace, &sealed).is_err());
         assert!(sealed.len() < MAX_SEALED_KEY);
     }
 

@@ -5,13 +5,14 @@ use ml_kem::array::typenum::Unsigned;
 pub use ml_dsa::{Generate, KeyExport, KeyInit, Keypair, Signer, Verifier};
 pub use ml_kem::{Decapsulate, Encapsulate, Kem, TryKeyInit};
 
-/// ML-DSA parameter set (FIPS 204, security category 5) used for tracker signing keys.
+/// ML-DSA parameter set (FIPS 204, security category 5) used for every signing key: trackers',
+/// servers' and users'.
 pub type MlDsa = ml_dsa::MlDsa87;
 
-/// ML-DSA-87 public key, used to verify tracker signatures.
+/// ML-DSA-87 public key.
 pub type MlDsaPublicKey = ml_dsa::VerifyingKey<MlDsa>;
 
-/// ML-DSA-87 private key, used by a tracker to sign its server listing.
+/// ML-DSA-87 private key.
 ///
 /// This is held as the 32-byte seed the expanded key is derived from, which is the serialization
 /// FIPS 204 recommends.
@@ -42,7 +43,8 @@ pub const ML_DSA_SEED_BYTES: usize = <MlDsaPrivateKey as ml_dsa::KeySizeUser>::K
 /// test pins the result.
 pub const ML_DSA_SIGNATURE_BYTES: usize = size_of::<EncodedMlDsaSignature>();
 
-/// ML-KEM parameter set (FIPS 203, security category 5) used for the transport handshake.
+/// ML-KEM parameter set (FIPS 203, security category 5) used for the transport handshake and for
+/// end-to-end keys between users.
 pub type MlKem = ml_kem::MlKem1024;
 
 /// ML-KEM-1024 encapsulation (public) key.
@@ -56,6 +58,12 @@ pub type MlKemCiphertext = ml_kem::Ciphertext<MlKem>;
 
 /// Length in bytes of an encoded ML-KEM-1024 public key.
 pub const ML_KEM_PUBLIC_KEY_BYTES: usize = <MlKemPublicKey as ml_kem::KeySizeUser>::KeySize::USIZE;
+
+/// The 64-byte seed an [`MlKemPrivateKey`] is derived from.
+pub type MlKemSeed = ml_kem::Seed;
+
+/// Length in bytes of an ML-KEM-1024 private key seed.
+pub const ML_KEM_SEED_BYTES: usize = <MlKemPrivateKey as ml_kem::KeySizeUser>::KeySize::USIZE;
 
 /// Length in bytes of an ML-KEM-1024 ciphertext.
 pub const ML_KEM_CIPHERTEXT_BYTES: usize = <MlKem as Kem>::CiphertextSize::USIZE;
@@ -77,6 +85,7 @@ mod tests {
         assert_eq!(ML_DSA_SIGNATURE_BYTES, 4627);
         assert_eq!(ML_KEM_PUBLIC_KEY_BYTES, 1568);
         assert_eq!(ML_KEM_CIPHERTEXT_BYTES, 1568);
+        assert_eq!(ML_KEM_SEED_BYTES, 64);
     }
 
     /// A freshly generated key pair round-trips through its byte encodings and verifies.

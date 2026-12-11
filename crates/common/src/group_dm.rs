@@ -29,7 +29,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::dm;
-use crate::net::tcp::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use crate::identity::IdentityKey;
+use crate::pqc::{MlDsaPrivateKey, MlDsaSignature, Signer, Verifier};
 
 /// Identifies a group conversation. Chosen at random by whoever starts the
 /// group, so the key can be bound to it before the server has seen it.
@@ -59,9 +60,6 @@ pub fn normalize_group_name(name: &str) -> Result<Option<String>> {
 /// Domain separation for message signatures, so a signature made here can't be
 /// replayed as one over anything else the identity key signs.
 const SIGNATURE_CONTEXT: &[u8] = b"conclave-group-message";
-
-/// Length of an ed25519 signature.
-const SIGNATURE_LEN: usize = 64;
 
 /// The symmetric key every member of one group conversation holds.
 #[derive(Clone, Deserialize, Serialize, Zeroize, ZeroizeOnDrop)]
@@ -107,7 +105,7 @@ pub struct GroupGrant {
 }
 
 /// Seal a group's key, and its current name, for one member with the key the
-/// sender shares with them one-to-one ([`dm::shared_key`]).
+/// sender shares with them one-to-one (see [`dm`]).
 ///
 /// # Panics
 ///
@@ -218,14 +216,14 @@ fn signed_bytes(group: GroupId, payload: &[u8]) -> Vec<u8> {
 pub fn seal(
     key: &GroupKey,
     group: GroupId,
-    sender: &SigningKey,
+    sender: &MlDsaPrivateKey,
     payload: &GroupPayload,
 ) -> Vec<u8> {
     let payload = postcard::to_stdvec(payload).expect("a group payload always serializes");
     let signature = sender.sign(&signed_bytes(group, &payload));
     let signed = Signed {
         payload,
-        signature: signature.to_bytes().to_vec(),
+        signature: signature.encode().to_vec(),
     };
     dm::encrypt(
         &key.0,
@@ -242,22 +240,17 @@ pub fn seal(
 pub fn open(
     key: &GroupKey,
     group: GroupId,
-    sender: &VerifyingKey,
+    sender: &IdentityKey,
     sealed: &[u8],
 ) -> Result<GroupPayload> {
     let bytes = dm::decrypt(&key.0, sealed)?;
     let signed: Signed =
         postcard::from_bytes(&bytes).map_err(|e| anyhow!("Unrecognised group message: {e}"))?;
-    let signature: [u8; SIGNATURE_LEN] = signed
-        .signature
-        .as_slice()
-        .try_into()
+    let signature = MlDsaSignature::try_from(signed.signature.as_slice())
         .map_err(|_| anyhow!("Group message signature is malformed"))?;
     sender
-        .verify(
-            &signed_bytes(group, &signed.payload),
-            &Signature::from_bytes(&signature),
-        )
+        .verifying_key()
+        .verify(&signed_bytes(group, &signed.payload), &signature)
         .map_err(|_| anyhow!("Group message is not signed by its sender"))?;
     postcard::from_bytes(&signed.payload).map_err(|e| anyhow!("Unrecognised group message: {e}"))
 }
@@ -265,7 +258,14 @@ pub fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::identity::UserSecret;
     use crate::net::tcp::random_keypair;
+
+    /// A signing key and its public half as the roster has it
+    fn signer() -> (MlDsaPrivateKey, IdentityKey) {
+        let (private, public) = random_keypair();
+        (private, IdentityKey::from(&public))
+    }
 
     fn text(id: u32, text: &str) -> GroupPayload {
         GroupPayload::Text {
@@ -277,32 +277,29 @@ mod tests {
     /// The key reaches each member intact, and only for the group it was sent for.
     #[test]
     fn a_key_grant_opens_for_its_member_and_group_only() {
-        let (alice, alice_public) = random_keypair();
-        let (bob, bob_public) = random_keypair();
-        let (eve, _) = random_keypair();
+        let alice = UserSecret::generate();
+        let bob = UserSecret::generate();
+        let eve = UserSecret::generate();
+        let alice_bob = dm::test_pair(&alice, &bob);
+        let alice_eve = dm::test_pair(&alice, &eve);
         let group = new_group_id();
         let key = GroupKey::generate();
 
-        let sealed = seal_key(
-            &dm::shared_key(&alice, &bob_public),
-            group,
-            &key,
-            Some("Lunch crew"),
-        );
+        let sealed = seal_key(&alice_bob, group, &key, Some("Lunch crew"));
         // The name travels inside the seal, out of the server's sight.
         assert!(!sealed.windows(10).any(|w| w == b"Lunch crew"));
-        let opened = open_key(&dm::shared_key(&bob, &alice_public), group, &sealed).unwrap();
+        let opened = open_key(&alice_bob, group, &sealed).unwrap();
         assert_eq!(opened.key.0, key.0);
         assert_eq!(opened.name.as_deref(), Some("Lunch crew"));
 
         // Relabelled as another group: refused.
-        assert!(open_key(&dm::shared_key(&bob, &alice_public), group + 1, &sealed).is_err());
+        assert!(open_key(&alice_bob, group + 1, &sealed).is_err());
         // Someone else's pairwise key: refused.
-        assert!(open_key(&dm::shared_key(&eve, &alice_public), group, &sealed).is_err());
+        assert!(open_key(&alice_eve, group, &sealed).is_err());
 
         // A group with no name grants none.
-        let sealed = seal_key(&dm::shared_key(&alice, &bob_public), group, &key, None);
-        let opened = open_key(&dm::shared_key(&bob, &alice_public), group, &sealed).unwrap();
+        let sealed = seal_key(&alice_bob, group, &key, None);
+        let opened = open_key(&alice_bob, group, &sealed).unwrap();
         assert!(opened.name.is_none());
     }
 
@@ -319,7 +316,7 @@ mod tests {
 
     #[test]
     fn a_member_reads_another_members_message() {
-        let (alice, alice_public) = random_keypair();
+        let (alice, alice_public) = signer();
         let group = new_group_id();
         let key = GroupKey::generate();
 
@@ -350,8 +347,8 @@ mod tests {
     /// Every member holds the key, so only the signature says who wrote it.
     #[test]
     fn a_member_cannot_pass_a_message_off_as_another_members() {
-        let (_alice, alice_public) = random_keypair();
-        let (mallory, _) = random_keypair();
+        let (_alice, alice_public) = signer();
+        let (mallory, _) = signer();
         let group = new_group_id();
         let key = GroupKey::generate();
 
@@ -361,7 +358,7 @@ mod tests {
 
     #[test]
     fn a_message_does_not_open_elsewhere() {
-        let (alice, alice_public) = random_keypair();
+        let (alice, alice_public) = signer();
         let group = new_group_id();
         let key = GroupKey::generate();
         let sealed = seal(&key, group, &alice, &text(1, "hi"));

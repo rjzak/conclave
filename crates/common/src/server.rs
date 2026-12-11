@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::admin::server::{ClientAdminMessagesEncrypted, ServerAdminMessagesEncrypted};
+use crate::dm::PairOffer;
 use crate::files::FileEntry;
 use crate::forum::{ForumPost, ForumThreadInfo, ForumTopic, NewForumPost, NewForumThread};
 use crate::group::GroupTag;
 use crate::group_dm::GroupId;
+use crate::identity::{KemKey, UserKey};
 use crate::net::udp::UdpTicket;
 use crate::poll::{Poll, PollVote};
 use crate::reaction::ReactionTally;
@@ -17,8 +19,8 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-mod key;
-pub use key::ServerKey;
+/// A server's public key
+pub type ServerKey = crate::identity::IdentityKey;
 
 /// Protocol for getting the server's public key
 pub mod unencrypted {
@@ -309,8 +311,9 @@ pub struct ConnectedUser {
     /// User's ID, if authenticated.
     pub user_id: Option<u32>,
 
-    /// The user's ed25519 identity public key to enable E2E direct messages.
-    pub public_key: [u8; 32],
+    /// The user's public keys: the signing key they presented in the handshake, and the key
+    /// exchange key end-to-end keys with them are set up with (see [`crate::dm`]).
+    pub identity: UserKey,
 
     /// The user's timezone as whole hours relative to GMT (e.g. `-5`, `2`), if
     /// shared. Other users compute the difference against their own.
@@ -397,6 +400,10 @@ pub struct AuthRequest {
 
     /// Login credentials; `None` for an anonymous guest.
     pub auth: Option<UserAuthentication>,
+
+    /// The user's key exchange key. With the signing key from the handshake, it makes up the
+    /// identity other users see (see [`crate::dm`]).
+    pub kem_key: KemKey,
 }
 
 /// Client to Server messages for encrypted connections
@@ -579,6 +586,15 @@ pub enum ServerMessagesEncrypted {
     FileMkdirRequest {
         /// Path of the directory to create, relative to the share root
         path: String,
+    },
+
+    /// Give another connected user this client's half of the key the two of them share (see
+    /// [`crate::dm`]). Relayed as [`ClientMessagesEncrypted::PairOffered`].
+    PairOffer {
+        /// Recipient's connection id
+        to: u16,
+        /// The offer
+        offer: PairOffer,
     },
 
     /// Send an encrypted  direct message to another connected user, by connection id.
@@ -903,6 +919,14 @@ pub enum ClientMessagesEncrypted {
 
     /// The server finalized an upload successfully.
     FileUploadComplete,
+
+    /// Another user's half of the key the two of you share (see [`crate::dm`]).
+    PairOffered {
+        /// Sender's connection id
+        from: u16,
+        /// The offer
+        offer: PairOffer,
+    },
 
     /// A direct message relayed from another connected user.
     DirectMessageReceived {

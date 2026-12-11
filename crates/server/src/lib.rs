@@ -27,15 +27,18 @@ use conclave_common::forum::{
 };
 use conclave_common::group::GroupTag;
 use conclave_common::group_dm::{GroupId, MAX_GROUP_MEMBERS};
+use conclave_common::identity::{IdentityKey, UserKey};
 use conclave_common::net::DEFAULT_REKEY_INTERVAL;
 use conclave_common::net::tcp::{
-    DefaultEncryptedStream, EncryptedRead, EncryptedWrite, random_keypair_mldsa,
+    DefaultEncryptedStream, EncryptedRead, EncryptedWrite, random_keypair,
 };
 use conclave_common::net::udp::{
     DefaultDatagramListener, DefaultListenerRead, DefaultListenerWrite, UdpTicket,
 };
 use conclave_common::poll::{NewPoll, Poll, PollOption, PollVote};
-use conclave_common::pqc::{Keypair, ML_DSA_SEED_BYTES, MlDsaPrivateKey, MlDsaSeed};
+use conclave_common::pqc::{
+    KEY_HASH_BYTES, Keypair, ML_DSA_SEED_BYTES, MlDsaPrivateKey, MlDsaSeed,
+};
 use conclave_common::reaction::{
     MAX_REACTIONS_PER_ITEM, ReactionTally, normalize_emoji, tally_reactions,
 };
@@ -63,7 +66,6 @@ use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use async_sqlite::rusqlite::fallible_iterator::FallibleIterator;
 use async_sqlite::rusqlite::{Batch, Connection, OptionalExtension, params};
 use async_sqlite::{Client, ClientBuilder, JournalMode};
-use ed25519_dalek::VerifyingKey;
 use ip_network::IpNetwork;
 use jiff::{SignedDuration, Timestamp};
 use mdns_sd::{ServiceDaemon, ServiceInfo};
@@ -504,7 +506,7 @@ impl State {
             !sqlite_path.as_ref().exists(),
             "Database path already exists"
         );
-        let (private_key, public_key) = random_keypair_mldsa();
+        let (private_key, public_key) = random_keypair();
         let new_admin_password = Zeroizing::new(Uuid::new_v4().to_string());
 
         #[cfg(unix)]
@@ -2289,6 +2291,7 @@ impl State {
                                                     profile,
                                                     urls,
                                                     auth,
+                                                    kem_key,
                                                 },
                                             ),
                                         ) => {
@@ -2297,8 +2300,7 @@ impl State {
                                             // and file encryption key from it, so a
                                             // member without one could only be
                                             // written to in the clear.
-                                            let Some(client_key) =
-                                                stream.client_key().map(VerifyingKey::to_bytes)
+                                            let Some(client_key) = stream.client_key().cloned()
                                             else {
                                                 warn!(
                                                     "Rejecting {client}: no identity key offered"
@@ -2424,7 +2426,10 @@ impl State {
                                                 idle: SignedDuration::default(),
                                                 color,
                                                 user_id,
-                                                public_key: client_key,
+                                                identity: UserKey {
+                                                    signing: client_key,
+                                                    kem: kem_key,
+                                                },
                                                 timezone: user_local_time,
                                                 avatar,
                                             });
@@ -2952,6 +2957,14 @@ impl State {
                     if let Some(err) = self.file_mkdir(&path, &user).await {
                         reply(&write, &addr, &err).await;
                     }
+                }
+
+                ServerMessagesEncrypted::PairOffer { to, offer } => {
+                    let delivery = ClientMessagesEncrypted::PairOffered {
+                        from: user.id,
+                        offer,
+                    };
+                    self.send_to_connection(to, &delivery).await;
                 }
 
                 ServerMessagesEncrypted::DirectMessage { to, payload } => {
@@ -4930,7 +4943,7 @@ impl State {
     }
 
     /// All posts within a thread, in creation order.
-    async fn forum_posts(&self, thread: u32, viewer: [u8; 32]) -> Vec<ForumPost> {
+    async fn forum_posts(&self, thread: u32, viewer: UserHash) -> Vec<ForumPost> {
         let key = viewer.to_vec();
         self.sqlite
             .conn(move |conn| {
@@ -4981,7 +4994,7 @@ impl State {
     }
 
     /// One post's reactions, as one viewer sees them.
-    async fn post_reactions(&self, post: u32, viewer: [u8; 32]) -> Vec<ReactionTally> {
+    async fn post_reactions(&self, post: u32, viewer: UserHash) -> Vec<ReactionTally> {
         let key = viewer.to_vec();
         self.sqlite
             .conn(move |conn| {
@@ -5038,7 +5051,7 @@ impl State {
             })
             .await?;
 
-        let reactor = user.public_key.to_vec();
+        let reactor = user.identity.key_hash().to_vec();
         let reactor_name = user.display_name.clone();
         let reactor_user = user.user_id;
         self.sqlite
@@ -5097,7 +5110,7 @@ impl State {
             .await
             .iter()
             .filter(|c| ids.contains(&c.connection_id))
-            .map(|c| (c.conn.clone(), c.user.public_key))
+            .map(|c| (c.conn.clone(), c.user.identity.key_hash()))
             .collect();
         for (writer, key) in targets {
             let reactions = self.post_reactions(post, key).await;
@@ -5137,7 +5150,7 @@ impl State {
         let topic = new.topic;
         let author_user = user.user_id;
         let author_name = user.display_name.clone();
-        let author_key = user.public_key.to_vec();
+        let author_key = user.identity.key_hash().to_vec();
         let subject = new.subject;
         let body = new.body;
         let markdown = new.markdown;
@@ -5278,7 +5291,7 @@ impl State {
             .entry(thread)
             .or_default()
             .insert(connection_id);
-        let posts = self.forum_posts(thread, user.public_key).await;
+        let posts = self.forum_posts(thread, user.identity.key_hash()).await;
         let poll = self.poll_for_viewer(thread, Voter::of(user)).await;
         self.send_to_connection(
             connection_id,
@@ -6357,12 +6370,19 @@ fn decode_server_key(stored: &str) -> Result<MlDsaPrivateKey> {
     Ok(MlDsaPrivateKey::from_seed(&seed))
 }
 
+/// What the server knows a user by in its records, such as who reacted to a post: the hash of
+/// their public keys ([`UserKey::key_hash`])
+type UserHash = [u8; KEY_HASH_BYTES];
+
 /// Split an optional forum signature into its stored `(public_key, signature)`
 /// blob columns.
 #[inline]
 fn split_signature(signature: Option<&ForumSignature>) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     match signature {
-        Some(sig) => (Some(sig.public_key.to_vec()), Some(sig.signature.clone())),
+        Some(sig) => (
+            Some(sig.public_key.as_bytes().to_vec()),
+            Some(sig.signature.clone()),
+        ),
         None => (None, None),
     }
 }
@@ -6384,7 +6404,7 @@ enum Voter {
 
     /// A voter with no account, known by their client's identity key because
     /// there is nothing else to know them by.
-    Anonymous([u8; 32]),
+    Anonymous(UserHash),
 }
 
 impl Voter {
@@ -6393,7 +6413,7 @@ impl Voter {
     fn of(user: &ConnectedUser) -> Self {
         match user.user_id {
             Some(id) => Self::Account(id),
-            None => Self::Anonymous(user.public_key),
+            None => Self::Anonymous(user.identity.key_hash()),
         }
     }
 
@@ -6458,13 +6478,13 @@ fn row_to_forum_post(
     let public_key: Option<Vec<u8>> = row.get(7)?;
     let signature: Option<Vec<u8>> = row.get(8)?;
     let signature = match (public_key, signature) {
-        (Some(key_bytes), Some(sig)) if key_bytes.len() == 32 => {
-            let mut public_key = [0u8; 32];
-            public_key.copy_from_slice(&key_bytes);
-            Some(ForumSignature {
-                public_key,
-                signature: sig,
-            })
+        (Some(key_bytes), Some(sig)) => {
+            IdentityKey::from_bytes(&key_bytes)
+                .ok()
+                .map(|public_key| ForumSignature {
+                    public_key,
+                    signature: sig,
+                })
         }
         _ => None,
     };
@@ -6512,7 +6532,7 @@ mod tests {
     // https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#assert_is_empty
     #![allow(clippy::assert_is_empty)]
 
-    use conclave_common::net::tcp::random_keypair_mldsa;
+    use conclave_common::net::tcp::random_keypair;
     use conclave_common::tracker::TrackerProtocol::AdvertiseServer;
     use conclave_common::tracker::{Advertise, TrackerProtocol};
 
@@ -6532,7 +6552,7 @@ mod tests {
         let tracker_key = keys.public_key().clone();
         let state =
             conclave_tracker::State::new(IpAddr::V4(Ipv4Addr::LOCALHOST), PORT, keys, Vec::new());
-        let (_server_signing, server_verifying) = random_keypair_mldsa();
+        let (_server_signing, server_verifying) = random_keypair();
 
         let state_clone = state.clone();
         let tracker = tokio::spawn(async move {

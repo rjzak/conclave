@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use conclave_common::net::tcp::{SigningKey, VerifyingKey, random_keypair};
+use conclave_common::identity::UserSecret;
 use conclave_common::server::ServerKey;
 use conclave_common::tracker::TrackerWithKey;
 
@@ -45,19 +45,8 @@ pub struct ClientConfig {
     #[serde(default)]
     pub urls: BTreeMap<String, String>,
 
-    /// Signing (private) key
-    #[serde(
-        serialize_with = "conclave_common::serde::serialize_dalek_private_key",
-        deserialize_with = "conclave_common::serde::deserialize_dalek_private_key"
-    )]
-    pub signing_key: SigningKey,
-
-    /// Verifying (public) key
-    #[serde(
-        serialize_with = "conclave_common::serde::serialize_dalek_public_key",
-        deserialize_with = "conclave_common::serde::deserialize_dalek_public_key"
-    )]
-    pub verifying_key: VerifyingKey,
+    /// The user's private keys: ML-DSA for signing and ML-KEM for setting up end-to-end keys
+    pub identity: UserSecret,
 
     /// List of trackers to use
     #[serde(default)]
@@ -79,8 +68,6 @@ pub struct ClientConfig {
 
 impl Default for ClientConfig {
     fn default() -> Self {
-        let (signing_key, verifying_key) = random_keypair();
-
         Self {
             default_display_name: "Unnamed User".to_string(),
             default_share_timezone: true,
@@ -90,8 +77,7 @@ impl Default for ClientConfig {
             bookmarks: Vec::new(),
             known_hosts: Vec::new(),
             avatar: None,
-            signing_key,
-            verifying_key,
+            identity: UserSecret::generate(),
         }
     }
 }
@@ -219,7 +205,7 @@ pub struct KnownHost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use conclave_common::net::tcp::random_keypair_mldsa;
+    use conclave_common::net::tcp::random_keypair;
 
     #[test]
     fn avatar_round_trips_through_toml_and_json() {
@@ -246,7 +232,7 @@ mod tests {
             server: KnownHost {
                 host: "example.com".into(),
                 port: 1111,
-                key: ServerKey::from(&random_keypair_mldsa().1),
+                key: ServerKey::from(&random_keypair().1),
             },
             name: "Example".into(),
             display_name: "Me".into(),

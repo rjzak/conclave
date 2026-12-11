@@ -3,10 +3,11 @@
 //! Encrypted TCP socket negotiated using ML-KEM
 
 use super::{DEFAULT_REKEY_INTERVAL, VERSION};
+use crate::identity::IdentityKey;
 use crate::pqc::{
-    Decapsulate, Encapsulate, Kem, KeyExport, Keypair, ML_DSA_SIGNATURE_BYTES,
-    ML_KEM_CIPHERTEXT_BYTES, ML_KEM_PUBLIC_KEY_BYTES, MlDsaPrivateKey, MlDsaPublicKey,
-    MlDsaSignature, MlKem, MlKemCiphertext, MlKemPublicKey,
+    Decapsulate, Encapsulate, Kem, KeyExport, Keypair, ML_DSA_PUBLIC_KEY_BYTES,
+    ML_DSA_SIGNATURE_BYTES, ML_KEM_CIPHERTEXT_BYTES, ML_KEM_PUBLIC_KEY_BYTES, MlDsaPrivateKey,
+    MlDsaPublicKey, MlDsaSignature, MlKem, MlKemCiphertext, MlKemPublicKey, Verifier,
 };
 
 use std::io;
@@ -17,7 +18,6 @@ use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
     aead::{Aead, Generate, KeyInit},
 };
-pub use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hkdf::Hkdf;
 use sha2::{Digest, Sha384};
 use tokio::io::{AsyncRead, AsyncWrite, Interest, Ready};
@@ -161,7 +161,7 @@ pub struct EncryptedWrite<const REKEY_INTERVAL: u16> {
     write: OwnedWriteHalf,
     crypto: DirectionalCrypto<REKEY_INTERVAL>,
     /// The verified client identity, set by the server after a successful client-authenticated handshake.
-    client_key: Option<VerifyingKey>,
+    client_key: Option<IdentityKey>,
 }
 
 impl<const REKEY_INTERVAL: u16> EncryptedWrite<REKEY_INTERVAL> {
@@ -179,7 +179,7 @@ impl<const REKEY_INTERVAL: u16> EncryptedWrite<REKEY_INTERVAL> {
     /// Only populated on the server side after `accept`.
     #[inline]
     #[must_use]
-    pub fn client_key(&self) -> Option<&VerifyingKey> {
+    pub fn client_key(&self) -> Option<&IdentityKey> {
         self.client_key.as_ref()
     }
 
@@ -227,7 +227,7 @@ pub struct EncryptedStream<const REKEY_INTERVAL: u16> {
     send_crypto: DirectionalCrypto<REKEY_INTERVAL>,
     recv_crypto: DirectionalCrypto<REKEY_INTERVAL>,
     /// The verified client identity, set by the server after a successful client-authenticated handshake.
-    client_key: Option<VerifyingKey>,
+    client_key: Option<IdentityKey>,
 }
 
 impl<const REKEY_INTERVAL: u16> EncryptedStream<REKEY_INTERVAL> {
@@ -239,7 +239,7 @@ impl<const REKEY_INTERVAL: u16> EncryptedStream<REKEY_INTERVAL> {
     pub async fn connect(
         mut stream: TcpStream,
         server_identity: &MlDsaPublicKey,
-        client_key: Option<&SigningKey>,
+        client_key: Option<&MlDsaPrivateKey>,
     ) -> Result<Self> {
         // --- Client ephemeral ML-KEM keypair ---
         let (client_seckey, client_pubkey) = MlKem::generate_keypair();
@@ -275,10 +275,10 @@ impl<const REKEY_INTERVAL: u16> EncryptedStream<REKEY_INTERVAL> {
             // Signal: verifying key and signature follow
             stream.write_u8(USE_CLIENT_KEY).await?;
             stream
-                .write_all(client_key.verifying_key().as_bytes())
+                .write_all(&client_key.verifying_key().encode())
                 .await?;
-            let client_sig = client_key.sign(&transcript);
-            stream.write_all(&client_sig.to_bytes()).await?;
+            let client_sig = crate::pqc::Signer::sign(client_key, &transcript);
+            stream.write_all(&client_sig.encode()).await?;
         } else {
             stream.write_u8(0).await?;
         }
@@ -322,20 +322,22 @@ impl<const REKEY_INTERVAL: u16> EncryptedStream<REKEY_INTERVAL> {
 
         // Read client auth flag; if set, verify the client's verifying key and signature
         let client_key = if stream.read_u8().await? == USE_CLIENT_KEY {
-            let mut vk_buf = [0u8; 32];
+            let mut vk_buf = vec![0u8; ML_DSA_PUBLIC_KEY_BYTES];
             stream.read_exact(&mut vk_buf).await?;
-            let verifying_key = VerifyingKey::from_bytes(&vk_buf)
+            let identity = IdentityKey::from_bytes(&vk_buf)
                 .map_err(|e| anyhow!("Invalid client verifying key: {e}"))?;
 
-            let mut client_sig_buf = [0u8; 64];
+            let mut client_sig_buf = vec![0u8; ML_DSA_SIGNATURE_BYTES];
             stream.read_exact(&mut client_sig_buf).await?;
-            let client_sig = Signature::from_bytes(&client_sig_buf);
+            let client_sig = MlDsaSignature::try_from(client_sig_buf.as_slice())
+                .map_err(|_| anyhow!("Malformed client signature"))?;
 
-            verifying_key
+            identity
+                .verifying_key()
                 .verify(&transcript, &client_sig)
                 .map_err(|e| anyhow!("Failed to verify client signature: {e}"))?;
 
-            Some(verifying_key)
+            Some(identity)
         } else {
             None
         };
@@ -455,7 +457,7 @@ impl<const REKEY_INTERVAL: u16> EncryptedStream<REKEY_INTERVAL> {
     /// Only populated on the server side after `accept`.
     #[inline]
     #[must_use]
-    pub fn client_key(&self) -> Option<&VerifyingKey> {
+    pub fn client_key(&self) -> Option<&IdentityKey> {
         self.client_key.as_ref()
     }
 
@@ -508,18 +510,9 @@ fn derive_key(info: &[u8], shared: &[u8]) -> [u8; 32] {
     key
 }
 
-/// Generate random keypair
+/// Generate a random ML-DSA keypair
 #[must_use]
-pub fn random_keypair() -> (SigningKey, VerifyingKey) {
-    let bytes: [u8; 32] = Generate::generate();
-    let signing = SigningKey::from_bytes(&bytes);
-    let verifying = signing.verifying_key();
-    (signing, verifying)
-}
-
-/// Generate a random ML-DSA keypair, as used for a server's identity
-#[must_use]
-pub fn random_keypair_mldsa() -> (MlDsaPrivateKey, MlDsaPublicKey) {
+pub fn random_keypair() -> (MlDsaPrivateKey, MlDsaPublicKey) {
     let signing = MlDsaPrivateKey::generate();
     let verifying = signing.verifying_key();
     (signing, verifying)
@@ -536,7 +529,7 @@ mod tests {
     async fn crypto_socket() {
         const PORT: u16 = 12345;
 
-        let (server_signing, server_verifying) = random_keypair_mldsa();
+        let (server_signing, server_verifying) = random_keypair();
         let handle = tokio::spawn(async move {
             let listener = TcpListener::bind(format!("127.0.0.1:{PORT}"))
                 .await
@@ -590,7 +583,7 @@ mod tests {
         const PORT: u16 = 12344;
 
         let (client_signing, _client_verifying) = random_keypair();
-        let (server_signing, server_verifying) = random_keypair_mldsa();
+        let (server_signing, server_verifying) = random_keypair();
         let handle = tokio::spawn(async move {
             let listener = TcpListener::bind(format!("127.0.0.1:{PORT}"))
                 .await
@@ -644,7 +637,7 @@ mod tests {
     async fn crypto_socket_split() {
         const PORT: u16 = 12399;
 
-        let (server_signing, server_verifying) = random_keypair_mldsa();
+        let (server_signing, server_verifying) = random_keypair();
 
         let handle = tokio::spawn(async move {
             let listener = TcpListener::bind(format!("127.0.0.1:{PORT}"))
@@ -713,7 +706,7 @@ mod tests {
         const PORT: u16 = 12398;
 
         let (client_signing, _client_verifying) = random_keypair();
-        let (server_signing, server_verifying) = random_keypair_mldsa();
+        let (server_signing, server_verifying) = random_keypair();
 
         let handle = tokio::spawn(async move {
             let listener = TcpListener::bind(format!("127.0.0.1:{PORT}"))
@@ -780,8 +773,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn wrong_key() {
         const PORT: u16 = 12450;
-        let (server_signing, _) = random_keypair_mldsa();
-        let (_, server_verifying) = random_keypair_mldsa();
+        let (server_signing, _) = random_keypair();
+        let (_, server_verifying) = random_keypair();
 
         let handle = tokio::spawn(async move {
             let listener = TcpListener::bind(format!("127.0.0.1:{PORT}"))
@@ -820,7 +813,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn incorrect_rekey() {
         const PORT: u16 = 12460;
-        let (server_signing, server_verifying) = random_keypair_mldsa();
+        let (server_signing, server_verifying) = random_keypair();
 
         let handle = tokio::spawn(async move {
             let listener = TcpListener::bind(format!("127.0.0.1:{PORT}"))

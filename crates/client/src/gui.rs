@@ -1538,8 +1538,8 @@ fn render_forum_posts(
                 if ui.data(|d| d.get_temp::<bool>(sig_id)).unwrap_or(false) {
                     ui.label(
                         egui::RichText::new(format!(
-                            "public key: {}",
-                            hex::encode(signature.public_key)
+                            "key fingerprint: {}",
+                            signature.public_key.fingerprint()
                         ))
                         .monospace()
                         .size(10.0),

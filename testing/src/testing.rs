@@ -477,6 +477,10 @@ async fn identity_key_required_to_join() {
         profile: String::new(),
         urls: std::collections::BTreeMap::new(),
         auth: None,
+        kem_key: conclave_common::identity::UserSecret::generate()
+            .public()
+            .kem
+            .clone(),
     })
     .to_vec();
     encrypted.send(&join).await.unwrap();
@@ -1328,8 +1332,8 @@ async fn a_shared_display_name_does_not_share_reactions() {
     .await;
     let second = connect("second", None).await;
     assert_ne!(
-        first.my_public_key(),
-        second.my_public_key(),
+        first.my_identity(),
+        second.my_identity(),
         "two clients, two identities"
     );
 
@@ -1567,8 +1571,8 @@ async fn a_poll_counts_the_person_not_the_client() {
     // Come back as "Grace" through the same config — same key, same voter.
     let grace = connect(voter_config.clone(), "Grace", None).await;
     assert_eq!(
-        ada.my_public_key(),
-        grace.my_public_key(),
+        ada.my_identity(),
+        grace.my_identity(),
         "one config file, one identity, whatever name it gives"
     );
     grace.open_forum_thread(thread).await.unwrap();
@@ -1630,8 +1634,8 @@ async fn a_poll_counts_the_person_not_the_client() {
     )
     .await;
     assert_ne!(
-        author.my_public_key(),
-        second_device.my_public_key(),
+        author.my_identity(),
+        second_device.my_identity(),
         "two installs, two keys"
     );
 

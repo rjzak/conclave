@@ -20,6 +20,9 @@ pub mod config;
 /// Server connection management and protocol handling.
 pub mod conn;
 
+/// End-to-end keys shared with other users
+mod pairing;
+
 /// Tracker key confirmation and warnings shared by the GUI and admin UI.
 pub mod trackerui;
 
@@ -688,7 +691,7 @@ impl Client {
         self.pin_server_key(server, port, &key).await?;
 
         let config = self.config.read().await;
-        let signing_key = config.signing_key.clone();
+        let identity = config.identity.clone();
         // Derive a small 32×32 thumbnail to share with the server, prefer per-connection avatar
         let avatar_thumb = avatar
             .or_else(|| config.avatar.clone())
@@ -714,7 +717,8 @@ impl Client {
         };
 
         let mut encrypted_stream =
-            EncryptedStream::connect(stream, &key.verifying_key(), Some(&signing_key)).await?;
+            EncryptedStream::connect(stream, &key.verifying_key(), Some(identity.signing()))
+                .await?;
 
         // Share our timezone as whole hours relative to GMT so peers can compute the
         // difference; keep a copy so the GUI shows offsets relative to us.
@@ -731,6 +735,7 @@ impl Client {
             profile,
             urls,
             auth,
+            kem_key: identity.public().kem.clone(),
         })
         .to_vec();
         encrypted_stream.send(&login).await?;
@@ -748,7 +753,7 @@ impl Client {
                     encrypted_stream,
                     server_info,
                     &display_name,
-                    signing_key,
+                    identity,
                     own_timezone,
                 );
                 self.connection.write().await.push(conn.clone());

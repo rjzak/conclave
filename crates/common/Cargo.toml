@@ -14,7 +14,6 @@ version.workspace = true
 anyhow = { workspace = true, features = ["std"] }
 base64 = { workspace = true, features = ["alloc"] }
 chacha20poly1305 = { workspace = true, features = ["alloc", "getrandom", "zeroize"] }
-ed25519-dalek = { workspace = true, features = ["serde", "zeroize"] }
 hex = { workspace = true, features = ["std"] }
 hkdf = { workspace = true }
 jiff = { workspace = true, features = ["serde", "std"] }
