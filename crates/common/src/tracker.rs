@@ -10,7 +10,6 @@ use std::net::IpAddr;
 
 use anyhow::{anyhow, bail};
 use base64::Engine;
-use ed25519_dalek::VerifyingKey;
 use jiff::{SignedDuration, Timestamp};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -296,7 +295,7 @@ pub struct Advertise {
     pub url: String,
 
     /// Server's public key
-    pub key: VerifyingKey,
+    pub key: crate::server::ServerKey,
 }
 
 impl Advertise {

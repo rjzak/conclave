@@ -29,20 +29,21 @@ use conclave_common::group::GroupTag;
 use conclave_common::group_dm::{GroupId, MAX_GROUP_MEMBERS};
 use conclave_common::net::DEFAULT_REKEY_INTERVAL;
 use conclave_common::net::tcp::{
-    DefaultEncryptedStream, EncryptedRead, EncryptedWrite, random_keypair,
+    DefaultEncryptedStream, EncryptedRead, EncryptedWrite, random_keypair_mldsa,
 };
 use conclave_common::net::udp::{
     DefaultDatagramListener, DefaultListenerRead, DefaultListenerWrite, UdpTicket,
 };
 use conclave_common::poll::{NewPoll, Poll, PollOption, PollVote};
+use conclave_common::pqc::{Keypair, ML_DSA_SEED_BYTES, MlDsaPrivateKey, MlDsaSeed};
 use conclave_common::reaction::{
     MAX_REACTIONS_PER_ITEM, ReactionTally, normalize_emoji, tally_reactions,
 };
 use conclave_common::server::{
     AuthRequest, ChatEvent, ChatTopic, ChatroomInfo, ClientMessagesEncrypted, ConnectedUser,
     GroupKeyDelivery, GroupMember, IDLE_TIMEOUT_MINUTES, MAX_AVATAR_BYTES, MAX_BANNER_BYTES,
-    ServerError, ServerInformation, ServerMessagesEncrypted, UserAuthentication, UserDetails,
-    unencrypted,
+    ServerError, ServerInformation, ServerKey, ServerMessagesEncrypted, UserAuthentication,
+    UserDetails, unencrypted,
 };
 use conclave_common::tracker::TrackerProtocol::AdvertiseServer;
 use conclave_common::tracker::{Advertise, Tracker, TrackerKeyChanged, TrackerWithKey};
@@ -62,7 +63,7 @@ use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use async_sqlite::rusqlite::fallible_iterator::FallibleIterator;
 use async_sqlite::rusqlite::{Batch, Connection, OptionalExtension, params};
 use async_sqlite::{Client, ClientBuilder, JournalMode};
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::VerifyingKey;
 use ip_network::IpNetwork;
 use jiff::{SignedDuration, Timestamp};
 use mdns_sd::{ServiceDaemon, ServiceInfo};
@@ -315,10 +316,10 @@ pub struct State {
     started: Timestamp,
 
     /// Public key for verification
-    public_key: VerifyingKey,
+    public_key: ServerKey,
 
     /// Private key for signing
-    private_key: SigningKey,
+    private_key: Arc<MlDsaPrivateKey>,
 
     /// SQL Lite client
     sqlite: Client,
@@ -503,7 +504,7 @@ impl State {
             !sqlite_path.as_ref().exists(),
             "Database path already exists"
         );
-        let (private_key, public_key) = random_keypair();
+        let (private_key, public_key) = random_keypair_mldsa();
         let new_admin_password = Zeroizing::new(Uuid::new_v4().to_string());
 
         #[cfg(unix)]
@@ -520,18 +521,11 @@ impl State {
                 stmt.execute([])?;
             }
 
-            let private_key_string = hex::encode(private_key.to_bytes());
-            let public_key_string = hex::encode(public_key.to_bytes());
-            let combined_key = format!("{private_key_string}{public_key_string}");
+            let key_string = encode_server_key(&private_key);
 
             conn.execute(
                 "INSERT INTO SERVER_CONFIG(name, description, key, version) VALUES(?1, ?2, ?3, ?4)",
-                [
-                    &name,
-                    &description,
-                    &combined_key,
-                    env!("CARGO_PKG_VERSION"),
-                ],
+                [&name, &description, &*key_string, env!("CARGO_PKG_VERSION")],
             )?;
 
             if let Some(advertised_domain) = &advertised_domain {
@@ -581,8 +575,8 @@ impl State {
                 ip,
                 port,
                 started: Timestamp::now(),
-                public_key,
-                private_key,
+                public_key: ServerKey::from(&public_key),
+                private_key: Arc::new(private_key),
                 sqlite,
                 #[cfg(unix)]
                 config_directory: sqlite_dir,
@@ -717,13 +711,7 @@ impl State {
                 ))
             })?;
 
-            let keypair = hex::decode(keypair)?;
-            let keypair: [u8; 64] = keypair
-                .try_into()
-                .map_err(|_| anyhow!("Invalid keypair length"))?;
-
-            let private_key = SigningKey::from_keypair_bytes(&keypair)
-                .map_err(|_| anyhow!("Invalid private key"))?;
+            let private_key = decode_server_key(&keypair)?;
             let public_key = private_key.verifying_key();
 
             let trackers = {
@@ -796,8 +784,8 @@ impl State {
             ip,
             port,
             started: Timestamp::now(),
-            public_key,
-            private_key,
+            public_key: ServerKey::from(&public_key),
+            private_key: Arc::new(private_key),
             sqlite,
             #[cfg(unix)]
             config_directory: sqlite_dir,
@@ -1964,7 +1952,7 @@ impl State {
             max_users: self.max_connections.load(Ordering::Relaxed),
             started: self.started,
             url: self.url.clone(),
-            key: self.public_key,
+            key: self.public_key.clone(),
         }
     }
 
@@ -2217,8 +2205,9 @@ impl State {
                         };
                         match message {
                             unencrypted::ClientToServer::KeyRequest => {
-                                let response =
-                                    unencrypted::ServerToClient::PublicKey(self_clone.public_key);
+                                let response = unencrypted::ServerToClient::PublicKey(
+                                    self_clone.public_key.clone(),
+                                );
                                 if let Err(e) = response.send(&mut socket).await {
                                     error!("Failed to send key response: {e}");
                                 }
@@ -3246,7 +3235,7 @@ impl State {
             name: self.server_name(),
             description: self.server_description(),
             url: self.url.clone(),
-            key: self.public_key,
+            key: self.public_key.clone(),
             version: VERSION.clone(),
             anonymous: self.allow_anonymous.load(Ordering::Relaxed),
             users_connected: u32::try_from(self.connections.read().await.len()).unwrap_or_default(),
@@ -5812,12 +5801,13 @@ impl State {
         } else {
             format!("{}.local.", self.ip)
         };
-        let key_encoded = base64::engine::general_purpose::STANDARD.encode(self.public_key);
+        let key_encoded =
+            base64::engine::general_purpose::STANDARD.encode(self.public_key.key_hash());
         let server_name = self.server_name();
         let properties = [
             (conclave_common::MDNS_VERSION, VERSION.to_string()),
             (conclave_common::MDNS_DESCRIPTION, self.server_description()),
-            (conclave_common::MDNS_KEY, key_encoded),
+            (conclave_common::MDNS_KEY_HASH, key_encoded),
             (
                 conclave_common::MDNS_ANONYMOUS,
                 self.anonymous_clients_allowed().to_string(),
@@ -6350,6 +6340,23 @@ fn color_to_db([r, g, b]: [u8; 3]) -> i64 {
     (i64::from(r) << 16) | (i64::from(g) << 8) | i64::from(b)
 }
 
+/// Encode a server key for `SERVER_CONFIG.key`: the hex of its 32-byte seed
+fn encode_server_key(key: &MlDsaPrivateKey) -> Zeroizing<String> {
+    Zeroizing::new(hex::encode(key.to_seed()))
+}
+
+/// Decode `SERVER_CONFIG.key`
+fn decode_server_key(stored: &str) -> Result<MlDsaPrivateKey> {
+    let bytes = Zeroizing::new(hex::decode(stored)?);
+    let seed = MlDsaSeed::try_from(bytes.as_slice()).map_err(|_| {
+        anyhow!(
+            "Invalid server key length: {} bytes instead of {ML_DSA_SEED_BYTES}",
+            bytes.len()
+        )
+    })?;
+    Ok(MlDsaPrivateKey::from_seed(&seed))
+}
+
 /// Split an optional forum signature into its stored `(public_key, signature)`
 /// blob columns.
 #[inline]
@@ -6505,7 +6512,7 @@ mod tests {
     // https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#assert_is_empty
     #![allow(clippy::assert_is_empty)]
 
-    use conclave_common::net::tcp::random_keypair;
+    use conclave_common::net::tcp::random_keypair_mldsa;
     use conclave_common::tracker::TrackerProtocol::AdvertiseServer;
     use conclave_common::tracker::{Advertise, TrackerProtocol};
 
@@ -6525,7 +6532,7 @@ mod tests {
         let tracker_key = keys.public_key().clone();
         let state =
             conclave_tracker::State::new(IpAddr::V4(Ipv4Addr::LOCALHOST), PORT, keys, Vec::new());
-        let (_server_signing, server_verifying) = random_keypair();
+        let (_server_signing, server_verifying) = random_keypair_mldsa();
 
         let state_clone = state.clone();
         let tracker = tokio::spawn(async move {
@@ -6571,7 +6578,7 @@ mod tests {
             max_users: u16::MAX,
             started: Timestamp::now(),
             url: String::new(),
-            key: server_verifying,
+            key: (&server_verifying).into(),
         })
         .send(&mut advertiser)
         .await
@@ -6792,5 +6799,33 @@ mod tests {
         let dns_record = encode_txt(properties.iter());
         println!("DNS record size: {}", dns_record.len());
         assert!(dns_record.len() < 512);
+    }
+
+    /// The server keeps its ML-DSA key across restarts.
+    #[test]
+    fn server_key_survives_restart() {
+        let tempdir = tempdir::TempDir::new("conclave_testing").unwrap();
+        let server_db = tempdir
+            .path()
+            .join(format!("testing_server_{}.db", uuid::Uuid::new_v4()));
+        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        let (state, _) = crate::State::new(
+            "Testing Server".into(),
+            "Description".into(),
+            localhost,
+            None,
+            1012,
+            false,
+            &server_db,
+        )
+        .unwrap();
+        let first = state.public_key.clone();
+        drop(state);
+
+        let reloaded = crate::State::load(localhost, 1012, false, &server_db).unwrap();
+        assert_eq!(reloaded.public_key, first);
+
+        assert!(crate::decode_server_key("abcd").is_err());
     }
 }

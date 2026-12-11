@@ -60,6 +60,10 @@ pub const ML_KEM_PUBLIC_KEY_BYTES: usize = <MlKemPublicKey as ml_kem::KeySizeUse
 /// Length in bytes of an ML-KEM-1024 ciphertext.
 pub const ML_KEM_CIPHERTEXT_BYTES: usize = <MlKem as Kem>::CiphertextSize::USIZE;
 
+/// Length in bytes of a server key hash: a SHA-384 digest, which stands in for the key where the
+/// key itself is too big to carry.
+pub const KEY_HASH_BYTES: usize = 48;
+
 #[cfg(test)]
 mod tests {
     use super::*;

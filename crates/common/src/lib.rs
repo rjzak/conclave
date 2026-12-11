@@ -99,8 +99,11 @@ pub const MDNS_ANONYMOUS: &str = "anonymous";
 /// Multicast DNS property for the server's description
 pub const MDNS_DESCRIPTION: &str = "description";
 
-/// Multicast DNS property containing the server's public key
-pub const MDNS_KEY: &str = "key";
+/// Multicast DNS property containing the base64 [`server::ServerKey::key_hash`] of the server's public key.
+///
+/// The key itself is too big for a TXT property, so clients fetch it from the server and check it
+/// against this.
+pub const MDNS_KEY_HASH: &str = "keyhash";
 
 /// Multicast DNS property for the server's version
 pub const MDNS_VERSION: &str = "version";

@@ -29,9 +29,10 @@ pub mod voice;
 use crate::config::{BookmarkEntry, ClientConfig, KnownHost};
 use crate::conn::ConclaveConnection;
 use conclave_common::net::tcp::{DefaultEncryptedStream, EncryptedStream};
+use conclave_common::pqc::KEY_HASH_BYTES;
 use conclave_common::server::{
-    AuthRequest, ClientMessagesEncrypted, ServerInformation, ServerMessagesEncrypted,
-    UserAuthentication, VerifyingKey, unencrypted,
+    AuthRequest, ClientMessagesEncrypted, ServerInformation, ServerKey, ServerMessagesEncrypted,
+    UserAuthentication, unencrypted,
 };
 use conclave_common::tracker::{
     Advertise, Tracker, TrackerKeyChanged, TrackerProtocol, TrackerWithKey,
@@ -384,7 +385,7 @@ impl Client {
     /// # Errors
     ///
     /// Networking errors may result, or the server may not return a key.
-    pub async fn fetch_server_key(host: &str, port: u16) -> Result<VerifyingKey> {
+    pub async fn fetch_server_key(host: &str, port: u16) -> Result<ServerKey> {
         let mut stream = TcpStream::connect(format!("{host}:{port}")).await?;
 
         info!("Requesting key from server");
@@ -415,7 +416,7 @@ impl Client {
     pub async fn fetch_server_info(
         host: &str,
         port: u16,
-        key: VerifyingKey,
+        key: &ServerKey,
         auth: Option<UserAuthentication>,
     ) -> Result<ServerInformation> {
         let mut stream = TcpStream::connect(format!("{host}:{port}")).await?;
@@ -424,7 +425,7 @@ impl Client {
             .await?;
 
         let mut encrypted_stream: DefaultEncryptedStream =
-            EncryptedStream::connect(stream, &key, None).await?;
+            EncryptedStream::connect(stream, &key.verifying_key(), None).await?;
 
         let query = ServerMessagesEncrypted::ServerInformationQuery(auth).to_vec();
         encrypted_stream.send(&query).await?;
@@ -506,7 +507,7 @@ impl Client {
     /// # Errors
     ///
     /// I/O errors may occur when writing to the config file.
-    pub async fn remove_bookmark_by_key(&self, key: VerifyingKey) -> Result<()> {
+    pub async fn remove_bookmark_by_key(&self, key: ServerKey) -> Result<()> {
         self.config
             .write()
             .await
@@ -536,13 +537,45 @@ impl Client {
     /// # Errors
     ///
     /// I/O errors may occur when writing to the config file.
-    pub async fn remove_known_server_by_key(&self, key: &VerifyingKey) -> Result<()> {
+    pub async fn remove_known_server_by_key(&self, key: &ServerKey) -> Result<()> {
         self.config
             .write()
             .await
             .known_hosts
             .retain(|b| b.key != *key);
         self.config.read().await.save(&self.config_file)
+    }
+
+    /// Check a server's key against the one pinned for its address, pinning it if there isn't
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a different key is pinned for the address.
+    async fn pin_server_key(&self, server: &str, port: u16, key: &ServerKey) -> Result<()> {
+        let mut config = self.config.write().await;
+        if let Some(known_host) = config
+            .known_hosts
+            .iter()
+            .find(|k| k.host == server && k.port == port)
+        {
+            ensure!(
+                known_host.key == *key,
+                "Danger! The key for {server}:{port} has changed!"
+            );
+        } else {
+            config.known_hosts.push(KnownHost {
+                host: server.to_string(),
+                port,
+                key: key.clone(),
+            });
+            if let Err(e) = config.save(&self.config_file) {
+                error!(
+                    "Failed to update config file for new known server key for {server}:{port}: {e:?}"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Read the user's configured default display name without blocking.
@@ -636,7 +669,7 @@ impl Client {
         share_time: bool,
         display_name: String,
         auth: Option<UserAuthentication>,
-        key: Option<VerifyingKey>,
+        key: Option<ServerKey>,
         avatar: Option<Vec<u8>>,
         profile: String,
         urls: BTreeMap<String, String>,
@@ -652,30 +685,7 @@ impl Client {
             .send(&mut stream)
             .await?;
 
-        if let Some(known_host) = self
-            .config
-            .read()
-            .await
-            .known_hosts
-            .iter()
-            .find(|k| k.host == server && k.port == port)
-        {
-            ensure!(
-                known_host.key == key,
-                "Danger! The key for {server}:{port} has changed!"
-            );
-        } else {
-            self.config.write().await.known_hosts.push(KnownHost {
-                host: server.to_string(),
-                port,
-                key,
-            });
-            if let Err(e) = self.config.read().await.save(&self.config_file) {
-                error!(
-                    "Failed to update config file for new known server key for {server}:{port}: {e:?}"
-                );
-            }
-        }
+        self.pin_server_key(server, port, &key).await?;
 
         let config = self.config.read().await;
         let signing_key = config.signing_key.clone();
@@ -704,7 +714,7 @@ impl Client {
         };
 
         let mut encrypted_stream =
-            EncryptedStream::connect(stream, &key, Some(&signing_key)).await?;
+            EncryptedStream::connect(stream, &key.verifying_key(), Some(&signing_key)).await?;
 
         // Share our timezone as whole hours relative to GMT so peers can compute the
         // difference; keep a copy so the GUI shows offsets relative to us.
@@ -791,7 +801,7 @@ pub struct DiscoveredServer {
     pub port: u16,
 
     /// Server's public key
-    pub key: VerifyingKey,
+    pub key: ServerKey,
 
     /// Server's Conclave version
     pub version: Version,
@@ -870,25 +880,17 @@ pub fn discover_servers() -> Result<Vec<DiscoveredServer>> {
             } else {
                 resolved.host.replace(".local.", "")
             };
-            let key = if let Some(key) = resolved.txt_properties.get(conclave_common::MDNS_KEY) {
-                let Ok(key) = base64::engine::general_purpose::STANDARD.decode(key.val_str())
-                else {
-                    error!("Server key failed base64 decoding");
-                    continue;
-                };
-                if key.len() != 32 {
-                    error!("Invalid key length: {}", key.len());
-                    continue;
-                }
-                let mut key_array = [0u8; 32];
-                key_array.copy_from_slice(&key);
-                let Ok(key) = VerifyingKey::from_bytes(&key_array) else {
-                    error!("Server key failed to be parsed");
-                    continue;
-                };
-                key
-            } else {
-                error!("Server did not provide a key");
+            let Some(key_hash) = resolved
+                .txt_properties
+                .get(conclave_common::MDNS_KEY_HASH)
+                .and_then(|hash| {
+                    base64::engine::general_purpose::STANDARD
+                        .decode(hash.val_str())
+                        .ok()
+                })
+                .and_then(|hash| <[u8; KEY_HASH_BYTES]>::try_from(hash).ok())
+            else {
+                error!("Server did not provide a valid key hash");
                 continue;
             };
 
@@ -928,17 +930,15 @@ pub fn discover_servers() -> Result<Vec<DiscoveredServer>> {
                     true
                 };
 
-            let server = DiscoveredServer {
+            servers.insert(Announced {
                 host,
-                key,
+                key_hash,
                 version,
                 description,
                 port: resolved.port,
                 name: resolved.fullname.replace(conclave_common::MDNS_NAME, ""),
                 anonymous_allowed,
-            };
-
-            servers.insert(server);
+            });
         }
         counter += 1;
         if counter > MAX_ITERS {
@@ -950,7 +950,74 @@ pub fn discover_servers() -> Result<Vec<DiscoveredServer>> {
         // Pass
     }
 
-    Ok(servers.into_iter().collect())
+    fetch_announced_keys(servers)
+}
+
+/// Fetch the key of each server announced over Multicast DNS. The announcement only has a hash
+/// of the key, as the key is too big for it, so this checks that each key matches.
+fn fetch_announced_keys(servers: HashSet<Announced>) -> Result<Vec<DiscoveredServer>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    Ok(runtime.block_on(async {
+        let mut discovered = Vec::with_capacity(servers.len());
+        for announced in servers {
+            let fetched = tokio::time::timeout(
+                DISCOVERY_KEY_TIMEOUT,
+                Client::fetch_server_key(&announced.host, announced.port),
+            )
+            .await;
+            let key = match fetched {
+                Ok(Ok(key)) if key.key_hash() == announced.key_hash => key,
+                Ok(Ok(_)) => {
+                    warn!(
+                        "{}:{} gave a key that doesn't match its announcement",
+                        announced.host, announced.port
+                    );
+                    continue;
+                }
+                Ok(Err(e)) => {
+                    warn!(
+                        "Failed to get the key of {}:{}: {e}",
+                        announced.host, announced.port
+                    );
+                    continue;
+                }
+                Err(_) => {
+                    warn!(
+                        "Timed out getting the key of {}:{}",
+                        announced.host, announced.port
+                    );
+                    continue;
+                }
+            };
+            discovered.push(DiscoveredServer {
+                name: announced.name,
+                description: announced.description,
+                host: announced.host,
+                port: announced.port,
+                key,
+                version: announced.version,
+                anonymous_allowed: announced.anonymous_allowed,
+            });
+        }
+        discovered
+    }))
+}
+
+/// How long discovery waits for a server announced over Multicast DNS to give its key
+const DISCOVERY_KEY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// A server as announced over Multicast DNS, before its key has been fetched
+#[derive(PartialEq, Eq, Hash)]
+struct Announced {
+    name: String,
+    description: String,
+    host: String,
+    port: u16,
+    key_hash: [u8; KEY_HASH_BYTES],
+    version: Version,
+    anonymous_allowed: bool,
 }
 
 /// Merge every tracker's latest listing into `out`, de-duplicated by server URL

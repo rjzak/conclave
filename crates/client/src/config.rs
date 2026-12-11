@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use conclave_common::net::tcp::{SigningKey, random_keypair};
-use conclave_common::server::VerifyingKey;
+use conclave_common::net::tcp::{SigningKey, VerifyingKey, random_keypair};
+use conclave_common::server::ServerKey;
 use conclave_common::tracker::TrackerWithKey;
 
 use std::collections::BTreeMap;
@@ -212,17 +212,14 @@ pub struct KnownHost {
     pub port: u16,
 
     /// Server's key
-    #[serde(
-        serialize_with = "conclave_common::serde::serialize_dalek_public_key",
-        deserialize_with = "conclave_common::serde::deserialize_dalek_public_key"
-    )]
     #[zeroize(skip)]
-    pub key: VerifyingKey,
+    pub key: ServerKey,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use conclave_common::net::tcp::random_keypair_mldsa;
 
     #[test]
     fn avatar_round_trips_through_toml_and_json() {
@@ -249,7 +246,7 @@ mod tests {
             server: KnownHost {
                 host: "example.com".into(),
                 port: 1111,
-                key: config.verifying_key,
+                key: ServerKey::from(&random_keypair_mldsa().1),
             },
             name: "Example".into(),
             display_name: "Me".into(),

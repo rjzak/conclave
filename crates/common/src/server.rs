@@ -12,20 +12,23 @@ use crate::voice::{VoiceEvent, VoiceParticipant};
 
 use std::collections::BTreeMap;
 
-pub use ed25519_dalek::VerifyingKey;
 use jiff::{SignedDuration, Timestamp};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+mod key;
+pub use key::ServerKey;
+
 /// Protocol for getting the server's public key
 pub mod unencrypted {
     use anyhow::{Result, anyhow};
-    use ed25519_dalek::VerifyingKey;
     use semver::Version;
     use serde::{Deserialize, Serialize};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
+
+    use super::ServerKey;
 
     /// Unencrypted messages to the server
     #[derive(Debug, PartialEq, Eq, Copy, Clone, Serialize, Deserialize)]
@@ -74,7 +77,7 @@ pub mod unencrypted {
     #[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
     pub enum ServerToClient {
         /// Server's public key
-        PublicKey(VerifyingKey),
+        PublicKey(ServerKey),
 
         /// Server's version
         Version(Version),
@@ -135,7 +138,7 @@ pub struct ServerInformation {
     pub url: String,
 
     /// Public key
-    pub key: VerifyingKey,
+    pub key: ServerKey,
 
     /// Whether chat is enabled on the server
     pub chat_enabled: bool,

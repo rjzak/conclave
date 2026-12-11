@@ -42,5 +42,6 @@ home = { workspace = true }
 jiff = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
+toml = { workspace = true, features = ["parse", "serde", "display"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 uuid = { workspace = true, features = ["v4"] }

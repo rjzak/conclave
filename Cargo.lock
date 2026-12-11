@@ -899,6 +899,7 @@ dependencies = [
  "serde",
  "sha2",
  "tokio",
+ "toml",
  "tracing-journald",
  "tracing-layer-win-eventlog",
  "tracing-subscriber",

@@ -14,7 +14,7 @@ use conclave_common::poll::{
 };
 use conclave_common::reaction::{REACTION_PALETTE, ReactionTally, SKIN_TONES, first_emoji};
 use conclave_common::server::{
-    ChatroomInfo, ConnectedUser, IDLE_TIMEOUT_MINUTES, UserAuthentication, VerifyingKey,
+    ChatroomInfo, ConnectedUser, IDLE_TIMEOUT_MINUTES, ServerKey, UserAuthentication,
 };
 use conclave_common::tracker::{Advertise, Tracker, TrackerWithKey};
 use conclave_common::url::{ServerUrl, parse_server_url, without_credentials};
@@ -29,7 +29,6 @@ use std::sync::{Arc, RwLock};
 use eframe::{Frame, egui};
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp, ZonedDateTime};
-use sha2::{Digest, Sha256};
 use tracing::{error, info};
 
 mod windows;
@@ -1041,7 +1040,7 @@ fn spawn_connect(
     share_time: bool,
     display_name: String,
     auth: Option<UserAuthentication>,
-    key: Option<VerifyingKey>,
+    key: Option<ServerKey>,
     avatar: Option<Vec<u8>>,
     profile: String,
     urls: BTreeMap<String, String>,
@@ -1869,7 +1868,7 @@ struct PendingServer {
     host: String,
     port: u16,
     /// Known key from discovery/tracker; `None` means the client will fetch it during connect.
-    key: Option<VerifyingKey>,
+    key: Option<ServerKey>,
     name: String,
     anonymous_allowed: bool,
 }
@@ -2194,14 +2193,14 @@ impl ConclaveGUI {
             let mut counts: HashMap<String, usize> = HashMap::new();
             for conn in &conns {
                 *counts
-                    .entry(hex::encode(conn.server_info().key.as_bytes()))
+                    .entry(conn.server_info().key.fingerprint())
                     .or_default() += 1;
             }
             conns
                 .iter()
                 .map(|conn| {
                     let info = conn.server_info();
-                    let server_key = hex::encode(info.key.as_bytes());
+                    let server_key = info.key.fingerprint();
                     let key = format!("{server_key}:{}", conn.local_id());
                     let label = if counts.get(&server_key).is_some_and(|&n| n > 1) {
                         format!("{} ({})", info.name, conn.display_name())
@@ -2275,7 +2274,7 @@ impl ConclaveGUI {
                                     bookmark.share_time,
                                     bookmark.display_name.clone(),
                                     auth,
-                                    Some(bookmark.server.key),
+                                    Some(bookmark.server.key.clone()),
                                     bookmark.avatar.clone(),
                                     bookmark.profile.clone(),
                                     bookmark.urls.clone(),
@@ -2342,7 +2341,7 @@ impl ConclaveGUI {
                                         let idx = c.iter().position(|conn| {
                                             format!(
                                                 "{}:{}",
-                                                hex::encode(conn.server_info().key),
+                                                conn.server_info().key.fingerprint(),
                                                 conn.local_id()
                                             ) == server.key
                                         });
@@ -2695,7 +2694,7 @@ impl ConclaveGUI {
                                                             *p = Some(PendingServer {
                                                                 host: server.host.clone(),
                                                                 port: server.port,
-                                                                key: Some(server.key),
+                                                                key: Some(server.key.clone()),
                                                                 name: server.name.clone(),
                                                                 anonymous_allowed: server
                                                                     .anonymous_allowed,
@@ -3126,12 +3125,13 @@ impl ConclaveGUI {
                                             });
                                         }
                                         if show_key {
-                                            let key_hex =
-                                                hex::encode(bookmark.server.key.as_bytes());
-                                            let key_sha256 = hex::encode(Sha256::digest(
-                                                bookmark.server.key.as_bytes(),
-                                            ));
-                                            ui.label(egui::RichText::new("Key (hex):").strong());
+                                            let key = &bookmark.server.key;
+                                            let key_hex = base64::Engine::encode(
+                                                &base64::engine::general_purpose::STANDARD,
+                                                key.as_bytes(),
+                                            );
+                                            let key_sha256 = key.fingerprint();
+                                            ui.label(egui::RichText::new("Key (base64):").strong());
                                             egui::ScrollArea::vertical()
                                                 .id_salt(("bm_key_hex", i))
                                                 .max_height(48.0)
@@ -3146,7 +3146,8 @@ impl ConclaveGUI {
                                                     );
                                                 });
                                             ui.label(
-                                                egui::RichText::new("Key (SHA-256):").strong(),
+                                                egui::RichText::new("Fingerprint (SHA-384):")
+                                                    .strong(),
                                             );
                                             ui.add(
                                                 egui::Label::new(
@@ -3360,7 +3361,7 @@ impl ConclaveGUI {
                         let key_reuse = edit_index
                             .and_then(|i| bookmarks.get(i))
                             .filter(|b| b.server.host == f_host && b.server.port == port)
-                            .map(|b| b.server.key);
+                            .map(|b| b.server.key.clone());
 
                         let name = std::mem::take(&mut f_name);
                         let host = std::mem::take(&mut f_host);
@@ -3411,7 +3412,7 @@ impl ConclaveGUI {
                                             password: pass.clone(),
                                         }
                                     });
-                                match Client::fetch_server_info(&host, port, key, handshake_auth)
+                                match Client::fetch_server_info(&host, port, &key, handshake_auth)
                                     .await
                                 {
                                     Ok(info) => info.name,
@@ -3576,7 +3577,7 @@ impl ConclaveGUI {
                                                         *p = Some(PendingServer {
                                                             host,
                                                             port,
-                                                            key: Some(server.key),
+                                                            key: Some(server.key.clone()),
                                                             name: server.name.clone(),
                                                             anonymous_allowed: server.anonymous,
                                                         });
@@ -3759,7 +3760,7 @@ impl ConclaveGUI {
                             share_time,
                             display_name,
                             auth,
-                            server.key,
+                            server.key.clone(),
                             // No per-server avatar here; connect falls back to the
                             // client's default avatar.
                             None,
@@ -3819,7 +3820,7 @@ impl ConclaveGUI {
         let mut server_counts: HashMap<String, usize> = HashMap::new();
         for conn in &conns {
             *server_counts
-                .entry(hex::encode(conn.server_info().key.as_bytes()))
+                .entry(conn.server_info().key.fingerprint())
                 .or_default() += 1;
         }
 
@@ -3830,7 +3831,7 @@ impl ConclaveGUI {
             .into_iter()
             .map(|conn| {
                 let info = conn.server_info();
-                let server_key = hex::encode(info.key.as_bytes());
+                let server_key = info.key.fingerprint();
                 let active = conn.connected_since().is_some();
                 let key = format!("{server_key}:{}", conn.local_id());
                 let name = if server_counts.get(&server_key).is_some_and(|&n| n > 1) {
@@ -3999,7 +4000,7 @@ impl ConclaveGUI {
                             let idx = c.iter().position(|conn| {
                                 format!(
                                     "{}:{}",
-                                    hex::encode(conn.server_info().key),
+                                    conn.server_info().key.fingerprint(),
                                     conn.local_id()
                                 ) == key
                             });

@@ -452,12 +452,14 @@ async fn identity_key_required_to_join() {
             .await
             .unwrap();
         let encrypted: DefaultEncryptedStream =
-            EncryptedStream::connect(stream, &key, None).await.unwrap();
+            EncryptedStream::connect(stream, &key.verifying_key(), None)
+                .await
+                .unwrap();
         encrypted
     };
 
     // ── Describing the server needs no key ────────────────────────────────
-    let info = conclave_client::Client::fetch_server_info(&host, PORT, key, None)
+    let info = conclave_client::Client::fetch_server_info(&host, PORT, &key, None)
         .await
         .unwrap();
     assert_eq!(info.name, "Keyless Server");
@@ -493,7 +495,7 @@ async fn identity_key_required_to_join() {
     // Not needing a key is not the same as needing nothing: the query answers
     // only a caller the server would let in.
     server.anonymous_clients_enabled(false).await.unwrap();
-    let refused = conclave_client::Client::fetch_server_info(&host, PORT, key, None).await;
+    let refused = conclave_client::Client::fetch_server_info(&host, PORT, &key, None).await;
     assert_eq!(
         refused.unwrap_err().to_string(),
         ServerError::AuthenticationRequired.to_string()
@@ -501,7 +503,7 @@ async fn identity_key_required_to_join() {
     let credentialed = conclave_client::Client::fetch_server_info(
         &host,
         PORT,
-        key,
+        &key,
         Some(("admin".to_string(), password.to_string()).into()),
     )
     .await

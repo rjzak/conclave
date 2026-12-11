@@ -22,7 +22,9 @@ use std::fmt;
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use conclave_common::pqc::{ML_KEM_CIPHERTEXT_BYTES, ML_KEM_PUBLIC_KEY_BYTES};
+use conclave_common::pqc::{
+    ML_DSA_SIGNATURE_BYTES, ML_KEM_CIPHERTEXT_BYTES, ML_KEM_PUBLIC_KEY_BYTES,
+};
 use conclave_common::server::unencrypted::{ClientToServer, ServerToClient};
 use conclave_common::tracker::TrackerProtocol;
 use serde::Serialize;
@@ -56,8 +58,8 @@ const USE_CLIENT_KEY: u8 = 1;
 /// Ed25519 verifying key and signature, sent after the flag when it is set.
 const CLIENT_AUTH: usize = 32 + 64;
 
-/// Ed25519 signature the server sends after the ML-KEM ciphertext.
-const SERVER_SIGNATURE: usize = 64;
+/// ML-DSA signature the server sends after the ML-KEM ciphertext.
+const SERVER_SIGNATURE: usize = ML_DSA_SIGNATURE_BYTES;
 
 /// What a proxy is standing in front of.
 #[derive(Clone, Copy, Debug)]

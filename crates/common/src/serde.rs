@@ -190,7 +190,7 @@ fn decode_mldsa_public_key(bytes: &[u8]) -> anyhow::Result<MlDsaPublicKey> {
 
 /// Read a byte string, accepting whichever of the byte or sequence representations the format
 /// happens to use.
-fn deserialize_bytes<'de, D>(deserializer: D) -> anyhow::Result<Vec<u8>, D::Error>
+pub(crate) fn deserialize_bytes<'de, D>(deserializer: D) -> anyhow::Result<Vec<u8>, D::Error>
 where
     D: Deserializer<'de>,
 {
