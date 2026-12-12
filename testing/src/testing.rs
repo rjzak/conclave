@@ -2778,11 +2778,11 @@ async fn voice_reaches_the_rest_of_the_room() {
         conn.with_voice(|voice| voice.mix(&mut out)).unwrap();
         conclave_client::voice::mixer::rms(&out)
     };
-    for _ in 0..10 {
-        assert!(ada.with_voice(|voice| voice.send_frame(tone())).unwrap());
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    // Keep speaking while waiting to be heard, rather than a fixed burst then a passive wait:
+    // the first exchange of voice keys goes through the pairwise key exchange over the network,
+    // which can easily outlast a short burst sent before it's ready.
     eventually("Grace to hear Ada", || {
+        assert!(ada.with_voice(|voice| voice.send_frame(tone())).unwrap());
         let heard = level(&grace);
         (heard > 0.1).then_some(heard)
     })
