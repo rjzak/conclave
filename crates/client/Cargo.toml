@@ -22,7 +22,7 @@ clap = { workspace = true, features = ["color", "derive", "help", "std", "string
 cpal = { workspace = true }
 dashmap = { workspace = true, features = ["inline"] }
 domain = { workspace = true, features = ["resolv"] }
-eframe = { workspace = true, features = ["accesskit", "default_fonts", "serde", "system_fonts", "wayland", "wgpu", "x11"] }
+eframe = { workspace = true, features = ["accesskit", "clipboard", "default_fonts", "links", "serde", "system_fonts", "wayland", "wgpu", "x11"] }
 egui = { workspace = true, features = ["default_fonts"] }
 epaint = { workspace = true, features = ["color_fonts"] }
 hex = { workspace = true, features = ["alloc"] }
