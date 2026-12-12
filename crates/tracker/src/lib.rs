@@ -10,7 +10,8 @@
 
 use conclave_common::TRACKER_DEFAULT_PORT;
 pub use conclave_common::VERSION;
-use conclave_common::pqc::{Generate, Keypair, MlDsaPrivateKey, MlDsaPublicKey};
+use conclave_common::identity::IdentityKey;
+use conclave_common::pqc::{Generate, Keypair, MlDsaPrivateKey};
 use conclave_common::tracker::{Advertise, SignedServerList, TrackerProtocol};
 
 use std::fmt::{Debug, Display};
@@ -137,8 +138,8 @@ impl TrackerConfig {
     ///
     /// # Errors
     ///
-    /// Returns errors if the file cannot be read, doesn't have an extension, isn't JSON or TOML,
-    /// or holds a public key that doesn't belong to the private key beside it.
+    /// Returns errors if the file cannot be read, doesn't have an extension, or isn't JSON or
+    /// TOML.
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
         let contents = std::fs::read_to_string(&path)?;
 
@@ -148,15 +149,6 @@ impl TrackerConfig {
             Some(ext) => bail!("Unsupported file format {}", ext.display()),
             None => bail!("File {} has no extension", path.as_ref().display()),
         };
-
-        // The public key is derivable from the private key, so a mismatch means the file was
-        // edited or merged by hand and the tracker would sign with a key nobody expects.
-        if config.keys.private_key.verifying_key() != config.keys.public_key {
-            bail!(
-                "Public key in {} does not belong to the private key beside it",
-                path.as_ref().display()
-            );
-        }
 
         Ok(config)
     }
@@ -233,40 +225,62 @@ impl Default for TrackerConfig {
     }
 }
 
-/// Tracker keypair
+/// Tracker keypair. Only the private key is saved: the public key is derived from it on load.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(from = "StoredKeys", into = "StoredKeys")]
 pub struct Keys {
+    /// ML-DSA 87 private key
+    private_key: MlDsaPrivateKey,
+
+    /// The public key, derived from the private key
+    public_key: IdentityKey,
+}
+
+/// [`Keys`] as saved in the config file
+#[derive(Serialize, Deserialize)]
+struct StoredKeys {
     /// ML-DSA 87 private key, stored as the 32-byte seed it is derived from
     #[serde(
         serialize_with = "conclave_common::serde::serialize_mldsa_private_key",
         deserialize_with = "conclave_common::serde::deserialize_mldsa_private_key"
     )]
     private_key: MlDsaPrivateKey,
+}
 
-    /// ML-DSA 87 public key
-    #[serde(
-        serialize_with = "conclave_common::serde::serialize_mldsa_public_key",
-        deserialize_with = "conclave_common::serde::deserialize_mldsa_public_key"
-    )]
-    public_key: MlDsaPublicKey,
+impl From<StoredKeys> for Keys {
+    fn from(stored: StoredKeys) -> Self {
+        Self::new(stored.private_key)
+    }
+}
+
+impl From<Keys> for StoredKeys {
+    fn from(keys: Keys) -> Self {
+        Self {
+            private_key: keys.private_key,
+        }
+    }
 }
 
 impl Default for Keys {
     fn default() -> Self {
-        let private_key = MlDsaPrivateKey::generate();
-        let public_key = private_key.verifying_key();
+        Self::new(MlDsaPrivateKey::generate())
+    }
+}
+
+impl Keys {
+    /// Keys from the private key
+    fn new(private_key: MlDsaPrivateKey) -> Self {
+        let public_key = IdentityKey::from(&private_key.verifying_key());
         Self {
             private_key,
             public_key,
         }
     }
-}
 
-impl Keys {
     /// The public key clients use to verify this tracker's server listings
     #[inline]
     #[must_use]
-    pub fn public_key(&self) -> &MlDsaPublicKey {
+    pub fn public_key(&self) -> &IdentityKey {
         &self.public_key
     }
 }
@@ -601,28 +615,6 @@ mod tests {
                 config.keys.public_key()
             );
         }
-    }
-
-    /// A key file whose public key belongs to some other private key is rejected rather than
-    /// silently signing with a key nobody has pinned.
-    #[test]
-    fn mismatched_keys_are_rejected() {
-        let dir = tempdir::TempDir::new("conclave_tracker_mismatch").unwrap();
-        let path = dir.path().join("config.toml");
-
-        let config = TrackerConfig {
-            ip: default_ip(),
-            port: 1234,
-            keys: Keys {
-                private_key: Keys::default().private_key,
-                public_key: Keys::default().public_key,
-            },
-            needs_saving: true,
-            blocked: Vec::new(),
-        };
-        config.save(&path).unwrap();
-
-        assert!(TrackerConfig::load(&path).is_err());
     }
 
     #[test]

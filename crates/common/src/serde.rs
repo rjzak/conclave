@@ -1,26 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::pqc::{
-    EncodedMlDsaPublicKey, KeyExport, ML_DSA_PUBLIC_KEY_BYTES, ML_DSA_SEED_BYTES,
-    ML_DSA_SIGNATURE_BYTES, MlDsaPrivateKey, MlDsaPublicKey, MlDsaSeed, MlDsaSignature,
+    KeyExport, ML_DSA_SEED_BYTES, ML_DSA_SIGNATURE_BYTES, MlDsaPrivateKey, MlDsaSeed,
+    MlDsaSignature,
 };
 
 use base64::Engine;
 use serde::{Deserialize, Deserializer, Serializer};
-
-/// Serialize an ML-DSA 87 public key as a base64 string
-///
-/// # Errors
-///
-/// Returns an error if serialization fails
-#[inline]
-pub fn serialize_mldsa_public_key<S>(k: &MlDsaPublicKey, s: S) -> anyhow::Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    let key = base64::engine::general_purpose::STANDARD.encode(k.encode());
-    s.serialize_str(&key)
-}
 
 /// Serialize an ML-DSA 87 private key as a base64 string
 ///
@@ -37,32 +23,6 @@ where
 {
     let key = base64::engine::general_purpose::STANDARD.encode(k.to_bytes());
     s.serialize_str(&key)
-}
-
-/// Deserialize an ML-DSA 87 public key from a base64 string
-///
-/// # Errors
-///
-/// Returns an error if the key is empty, if decoding fails, or if it isn't the right length
-#[inline]
-pub fn deserialize_mldsa_public_key<'de, D>(
-    deserializer: D,
-) -> anyhow::Result<MlDsaPublicKey, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    use serde::de::Error;
-
-    let key = String::deserialize(deserializer)?;
-    if key.is_empty() {
-        return Err(Error::custom("Public key is empty!"));
-    }
-
-    let key = base64::engine::general_purpose::STANDARD
-        .decode(key)
-        .map_err(Error::custom)?;
-
-    decode_mldsa_public_key(&key).map_err(Error::custom)
 }
 
 /// Deserialize an ML-DSA 87 private key from a base64 string
@@ -96,41 +56,6 @@ where
     })?;
 
     Ok(MlDsaPrivateKey::from_seed(&seed))
-}
-
-/// Serialize an ML-DSA 87 public key as raw bytes, for use on the wire rather than in a config
-/// file.
-///
-/// # Errors
-///
-/// Returns an error if serialization fails
-#[inline]
-pub fn serialize_mldsa_public_key_bytes<S>(
-    k: &MlDsaPublicKey,
-    s: S,
-) -> anyhow::Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    s.serialize_bytes(&k.encode())
-}
-
-/// Deserialize an ML-DSA 87 public key from raw bytes
-///
-/// # Errors
-///
-/// Returns an error if the bytes aren't a well-formed public key
-#[inline]
-pub fn deserialize_mldsa_public_key_bytes<'de, D>(
-    deserializer: D,
-) -> anyhow::Result<MlDsaPublicKey, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    use serde::de::Error;
-
-    let bytes = deserialize_bytes(deserializer)?;
-    decode_mldsa_public_key(&bytes).map_err(Error::custom)
 }
 
 /// Serialize an ML-DSA 87 signature as raw bytes
@@ -172,19 +97,6 @@ where
     }
 
     MlDsaSignature::try_from(bytes.as_slice()).map_err(|_| Error::custom("Signature is malformed!"))
-}
-
-/// Decode an ML-DSA 87 public key from its encoded form, reporting a length mismatch as an
-/// `anyhow` error so both the base64 and the raw-bytes deserializers can share the message.
-fn decode_mldsa_public_key(bytes: &[u8]) -> anyhow::Result<MlDsaPublicKey> {
-    let encoded = EncodedMlDsaPublicKey::try_from(bytes).map_err(|_| {
-        anyhow::anyhow!(
-            "Public key was {} bytes long instead of the expected {ML_DSA_PUBLIC_KEY_BYTES} bytes!",
-            bytes.len()
-        )
-    })?;
-
-    Ok(MlDsaPublicKey::decode(&encoded))
 }
 
 /// Read a byte string, accepting whichever of the byte or sequence representations the format

@@ -418,4 +418,49 @@ mod tests {
         assert_eq!(&user, secret.public());
         assert_eq!(user.fingerprint().len(), 2 * KEY_HASH_BYTES);
     }
+
+    /// Users are known by hashes of their public keys (reactions, votes, poll authors, forum
+    /// signatures), and only the seeds are saved. The keys derived from a seed are fixed by FIPS
+    /// 203/204, so this pins them: if a dependency upgrade ever derives different keys, every
+    /// saved identity would quietly become someone new, and this fails instead.
+    ///
+    /// The expected hashes match OpenSSL's own ML-DSA-87 and ML-KEM-1024, given the same seeds
+    /// (`openssl genpkey -algorithm ML-DSA-87 -pkeyopt hexseed:000102…1f`, and likewise for
+    /// ML-KEM-1024 with `000102…3f`).
+    #[test]
+    fn saved_seeds_always_derive_the_same_public_keys() {
+        #[derive(Deserialize)]
+        struct Config {
+            identity: UserSecret,
+        }
+
+        let engine = base64::engine::general_purpose::STANDARD;
+        let signing: Vec<u8> = (0..32).collect();
+        let kem: Vec<u8> = (0..64).collect();
+        let text = format!(
+            "[identity]\nsigning = \"{}\"\nkem = \"{}\"\n",
+            engine.encode(signing),
+            engine.encode(kem)
+        );
+        let user = toml::from_str::<Config>(&text).unwrap().identity;
+        let public = user.public();
+
+        let signing_hash = hex::encode(Sha384::digest(public.signing.as_bytes()));
+        let kem_hash = hex::encode(Sha384::digest(public.kem.as_bytes()));
+        assert_eq!(
+            signing_hash,
+            "57a8bdb8699c4db011830200874c10c134673783ba0a2b166bd32f1e780328162b7a84e6dcb43709b1851efbf9fd34ea",
+            "ML-DSA key derivation changed"
+        );
+        assert_eq!(
+            kem_hash,
+            "ba4b4110e076430953ec80eb6e2f6f05b4f32a5a6d1982993b44f9a4b7336442d53cefc88026849976768b3b593ec2f0",
+            "ML-KEM key derivation changed"
+        );
+        assert_eq!(
+            public.fingerprint(),
+            "2f3dd0338956630190d117d93a25535bba8e897616c8963e791281c4f1eff19bcba05e653a8f0e41be22715e73b09041",
+            "user fingerprint changed"
+        );
+    }
 }

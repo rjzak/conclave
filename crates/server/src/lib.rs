@@ -729,8 +729,8 @@ impl State {
                     })?
                     .collect::<async_sqlite::rusqlite::Result<Vec<(String, u16, String)>>>()?;
                 rows.into_iter()
-                    .map(TrackerWithKey::from)
-                    .collect::<Vec<TrackerWithKey>>()
+                    .map(TrackerWithKey::try_from)
+                    .collect::<Result<Vec<TrackerWithKey>>>()?
             };
 
             let database_version = Version::parse(&version)?;

@@ -492,12 +492,6 @@ impl<const REKEY_INTERVAL: u16> DatagramRead<REKEY_INTERVAL> {
 /// Default `EncryptedDatagram`
 pub type DefaultEncryptedDatagram = EncryptedDatagram<DEFAULT_REKEY_INTERVAL>;
 
-/// Default `DatagramRead`
-pub type DefaultDatagramRead = DatagramRead<DEFAULT_REKEY_INTERVAL>;
-
-/// Default `DatagramWrite`
-pub type DefaultDatagramWrite = DatagramWrite<DEFAULT_REKEY_INTERVAL>;
-
 /// Client: an encrypted datagram socket connected to the server
 pub struct EncryptedDatagram<const REKEY_INTERVAL: u16> {
     socket: Arc<UdpSocket>,

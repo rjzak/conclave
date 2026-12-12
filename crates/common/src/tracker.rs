@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::pqc::{
-    EncodedMlDsaPublicKey, EncodedMlDsaSignature, MlDsaPrivateKey, MlDsaPublicKey, MlDsaSignature,
-    Signer, Verifier,
-};
+use crate::identity::IdentityKey;
+use crate::pqc::{EncodedMlDsaSignature, MlDsaPrivateKey, MlDsaSignature, Signer, Verifier};
 
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
@@ -101,11 +99,7 @@ pub struct TrackerWithKey {
     pub port: u16,
 
     /// Tracker's public key
-    #[serde(
-        serialize_with = "crate::serde::serialize_mldsa_public_key",
-        deserialize_with = "crate::serde::deserialize_mldsa_public_key"
-    )]
-    pub key: MlDsaPublicKey,
+    pub key: IdentityKey,
 }
 
 /// A tracker's signed server list failed to verify with the key saved for it:
@@ -186,21 +180,14 @@ impl TrackerWithKey {
     /// look at.
     #[must_use]
     pub fn fingerprint(&self) -> String {
-        hex::encode(Sha256::digest(self.key_bytes()))
-    }
-
-    /// Returns the public key in its encoded form
-    #[inline]
-    #[must_use]
-    pub fn key_bytes(&self) -> EncodedMlDsaPublicKey {
-        self.key.encode()
+        hex::encode(Sha256::digest(self.key.as_bytes()))
     }
 
     /// Returns the public key as a base64 string
     #[inline]
     #[must_use]
     pub fn key_as_str(&self) -> String {
-        base64::engine::general_purpose::STANDARD.encode(self.key_bytes())
+        base64::engine::general_purpose::STANDARD.encode(self.key.as_bytes())
     }
 
     /// String representation of the tracker's address, useful for making
@@ -221,20 +208,17 @@ impl std::fmt::Debug for TrackerWithKey {
     }
 }
 
-impl From<(String, u16, String)> for TrackerWithKey {
-    /// # Panics
-    ///
-    /// This will panic if the key isn't proper base64 of if the decoded bytes aren't a valid public key.
-    fn from((host, port, key): (String, u16, String)) -> Self {
-        let key = match base64::engine::general_purpose::STANDARD.decode(key) {
-            Ok(key) => key,
-            Err(e) => panic!("Failed to decode base64 key for tracker {host}:{port}: {e}"),
-        };
-        let key = match EncodedMlDsaPublicKey::try_from(key.as_slice()) {
-            Ok(key) => MlDsaPublicKey::decode(&key),
-            Err(e) => panic!("Failed to public key bytes for tracker {host}:{port}: {e}"),
-        };
-        Self { host, port, key }
+/// A tracker as stored: host, port, and the key from [`TrackerWithKey::key_as_str`]
+impl TryFrom<(String, u16, String)> for TrackerWithKey {
+    type Error = anyhow::Error;
+
+    fn try_from((host, port, key): (String, u16, String)) -> anyhow::Result<Self> {
+        let key = base64::engine::general_purpose::STANDARD
+            .decode(key)
+            .map_err(|e| anyhow!("Failed to decode the key of tracker {host}:{port}: {e}"))?;
+        let key = IdentityKey::from_bytes(&key)
+            .map_err(|e| anyhow!("Invalid key for tracker {host}:{port}: {e}"))?;
+        Ok(Self { host, port, key })
     }
 }
 
@@ -395,8 +379,9 @@ impl SignedServerList {
     /// Verify the server list given the public key
     #[inline]
     #[must_use]
-    pub fn verify(&self, public_key: &MlDsaPublicKey) -> bool {
+    pub fn verify(&self, public_key: &IdentityKey) -> bool {
         public_key
+            .verifying_key()
             .verify(
                 &Self::signed_bytes(&self.servers, &self.version),
                 &self.signature,
@@ -423,8 +408,7 @@ impl std::fmt::Debug for SignedServerList {
 }
 
 /// Tracker protocol messages
-#[allow(clippy::large_enum_variant)]
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub enum TrackerProtocol {
     /// When the client wants to get a list of servers once.
     GetServers,
@@ -445,35 +429,7 @@ pub enum TrackerProtocol {
     ServersList(SignedServerList),
 
     /// Tracker's public key
-    TrackerKey(
-        #[serde(
-            serialize_with = "crate::serde::serialize_mldsa_public_key_bytes",
-            deserialize_with = "crate::serde::deserialize_mldsa_public_key_bytes"
-        )]
-        MlDsaPublicKey,
-    ),
-}
-
-impl std::fmt::Debug for TrackerProtocol {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            TrackerProtocol::GetServers => f.write_str("TrackerProtocol::GetServers"),
-            TrackerProtocol::Subscribe => f.write_str("TrackerProtocol::Subscribe"),
-            TrackerProtocol::KeyRequest => f.write_str("TrackerProtocol::KeyRequest"),
-            TrackerProtocol::AdvertiseServer(server) => f
-                .debug_struct("TrackerProtocol::AdvertiseServer")
-                .field("server", server)
-                .finish(),
-            TrackerProtocol::ServersList(list) => f
-                .debug_struct("TrackerProtocol::ServersList")
-                .field("list", list)
-                .finish(),
-            TrackerProtocol::TrackerKey(key) => f
-                .debug_struct("TrackerProtocol::TrackerKey")
-                .field("key", &hex::encode(key.encode()))
-                .finish(),
-        }
-    }
+    TrackerKey(IdentityKey),
 }
 
 impl TrackerProtocol {
@@ -510,6 +466,7 @@ impl TrackerProtocol {
 #[cfg(test)]
 mod tests {
     use super::{SignedServerList, TrackerKeyChanged, TrackerProtocol, TrackerWithKey};
+    use crate::identity::IdentityKey;
     use crate::pqc::{Generate, Keypair, MlDsaPrivateKey};
 
     use semver::Version;
@@ -518,7 +475,7 @@ mod tests {
         TrackerWithKey {
             host: "tracker.example".into(),
             port: 9321,
-            key: key.verifying_key(),
+            key: IdentityKey::from(&key.verifying_key()),
         }
     }
 
@@ -556,5 +513,19 @@ mod tests {
             })
         );
         answering.await.unwrap();
+    }
+
+    /// The server keeps its trackers as `(host, port, key)` rows, and gets the same tracker back,
+    /// or an error rather than a panic for a key that doesn't decode.
+    #[test]
+    fn a_stored_tracker_round_trips() {
+        let saved = tracker(&MlDsaPrivateKey::generate());
+        let row = (saved.host.clone(), saved.port, saved.key_as_str());
+        let loaded = TrackerWithKey::try_from(row).unwrap();
+        assert_eq!(loaded.key, saved.key);
+        assert_eq!(loaded.as_string(), "tracker.example:9321");
+
+        assert!(TrackerWithKey::try_from(("t".into(), 1, "not base64!".into())).is_err());
+        assert!(TrackerWithKey::try_from(("t".into(), 1, "AAAA".into())).is_err());
     }
 }

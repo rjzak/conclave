@@ -87,9 +87,6 @@ impl std::fmt::Display for Client {
     }
 }
 
-// TODO: Save and reuse tracker keys
-// TODO: Only ask for tracker key once
-
 impl Client {
     /// Create a client from a path to a config file. If the file doesn't exist,
     /// a default config will be created and saved to the path.
