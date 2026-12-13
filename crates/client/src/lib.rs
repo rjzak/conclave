@@ -42,6 +42,7 @@ use conclave_common::tracker::{
 };
 
 use std::collections::{BTreeMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -862,26 +863,20 @@ pub async fn lookup_srv_record(domain: &str) -> Result<(String, u16)> {
 pub fn discover_servers() -> Result<Vec<DiscoveredServer>> {
     use base64::Engine;
 
-    const MAX_ITERS: usize = 5;
-
     let mdns = ServiceDaemon::new()?;
 
-    // Use a set as we will likely get the same server multiple times
-    let mut servers = HashSet::new();
+    // Each server, by its full name: it's usually announced more than once, once per interface.
+    let mut servers = std::collections::HashMap::<String, Announced>::new();
     let receiver = mdns.browse(conclave_common::MDNS_NAME)?;
 
-    let mut counter = 0;
-    while let Ok(event) = receiver.recv() {
+    let deadline = std::time::Instant::now() + DISCOVERY_BROWSE_TIME;
+    while let Ok(event) = receiver.recv_deadline(deadline) {
         if let ServiceEvent::ServiceResolved(resolved) = event {
-            let host = if let Some(ip) = resolved
-                .addresses
-                .iter()
-                .find(|ip| !ip.is_loopback() && !ip.to_ip_addr().is_unspecified())
-            {
-                ip.to_string()
-            } else {
-                resolved.host.replace(".local.", "")
-            };
+            let addresses = announced_addresses(&resolved.addresses);
+            if addresses.is_empty() {
+                tracing::debug!("{} announced no IPv4 address", resolved.fullname);
+                continue;
+            }
             let Some(key_hash) = resolved
                 .txt_properties
                 .get(conclave_common::MDNS_KEY_HASH)
@@ -932,19 +927,24 @@ pub fn discover_servers() -> Result<Vec<DiscoveredServer>> {
                     true
                 };
 
-            servers.insert(Announced {
-                host,
+            let announced = Announced {
+                addresses: Vec::new(),
                 key_hash,
                 version,
                 description,
                 port: resolved.port,
                 name: resolved.fullname.replace(conclave_common::MDNS_NAME, ""),
                 anonymous_allowed,
-            });
-        }
-        counter += 1;
-        if counter > MAX_ITERS {
-            break;
+            };
+            let entry = servers
+                .entry(resolved.fullname.clone())
+                .or_insert(announced);
+            for address in addresses {
+                if !entry.addresses.contains(&address) {
+                    entry.addresses.push(address);
+                }
+            }
+            entry.addresses.sort_by_key(|ip| (ip.is_loopback(), *ip));
         }
     }
 
@@ -952,51 +952,44 @@ pub fn discover_servers() -> Result<Vec<DiscoveredServer>> {
         // Pass
     }
 
-    fetch_announced_keys(servers)
+    fetch_announced_keys(servers.into_values())
+}
+
+/// The addresses a client can try for an announced server: IPv4 only for now, and loopback
+/// (which only works if the server is on this machine) last.
+fn announced_addresses<'a>(
+    addresses: impl IntoIterator<Item = &'a mdns_sd::ScopedIp>,
+) -> Vec<Ipv4Addr> {
+    let mut found: Vec<Ipv4Addr> = addresses
+        .into_iter()
+        .filter_map(|ip| match ip.to_ip_addr() {
+            IpAddr::V4(ip) if !ip.is_unspecified() && !ip.is_multicast() => Some(ip),
+            _ => None,
+        })
+        .collect();
+    found.sort_by_key(|ip| (ip.is_loopback(), *ip));
+    found.dedup();
+    found
 }
 
 /// Fetch the key of each server announced over Multicast DNS. The announcement only has a hash
 /// of the key, as the key is too big for it, so this checks that each key matches.
-fn fetch_announced_keys(servers: HashSet<Announced>) -> Result<Vec<DiscoveredServer>> {
+fn fetch_announced_keys(
+    servers: impl IntoIterator<Item = Announced>,
+) -> Result<Vec<DiscoveredServer>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     Ok(runtime.block_on(async {
-        let mut discovered = Vec::with_capacity(servers.len());
+        let mut discovered = Vec::new();
         for announced in servers {
-            let fetched = tokio::time::timeout(
-                DISCOVERY_KEY_TIMEOUT,
-                Client::fetch_server_key(&announced.host, announced.port),
-            )
-            .await;
-            let key = match fetched {
-                Ok(Ok(key)) if key.key_hash() == announced.key_hash => key,
-                Ok(Ok(_)) => {
-                    warn!(
-                        "{}:{} gave a key that doesn't match its announcement",
-                        announced.host, announced.port
-                    );
-                    continue;
-                }
-                Ok(Err(e)) => {
-                    warn!(
-                        "Failed to get the key of {}:{}: {e}",
-                        announced.host, announced.port
-                    );
-                    continue;
-                }
-                Err(_) => {
-                    warn!(
-                        "Timed out getting the key of {}:{}",
-                        announced.host, announced.port
-                    );
-                    continue;
-                }
+            let Some((host, key)) = announced_key(&announced).await else {
+                continue;
             };
             discovered.push(DiscoveredServer {
                 name: announced.name,
                 description: announced.description,
-                host: announced.host,
+                host: host.to_string(),
                 port: announced.port,
                 key,
                 version: announced.version,
@@ -1007,15 +1000,43 @@ fn fetch_announced_keys(servers: HashSet<Announced>) -> Result<Vec<DiscoveredSer
     }))
 }
 
+/// Fetch an announced server's key from the first of its addresses that answers with the key it
+/// announced, giving that address and the key.
+async fn announced_key(announced: &Announced) -> Option<(Ipv4Addr, ServerKey)> {
+    for &address in &announced.addresses {
+        let host = address.to_string();
+        let fetched = tokio::time::timeout(
+            DISCOVERY_KEY_TIMEOUT,
+            Client::fetch_server_key(&host, announced.port),
+        )
+        .await;
+        match fetched {
+            Ok(Ok(key)) if key.key_hash() == announced.key_hash => return Some((address, key)),
+            Ok(Ok(_)) => warn!(
+                "{host}:{} gave a key that doesn't match its announcement",
+                announced.port
+            ),
+            Ok(Err(e)) => warn!("Failed to get the key of {host}:{}: {e}", announced.port),
+            Err(_) => warn!("Timed out getting the key of {host}:{}", announced.port),
+        }
+    }
+    None
+}
+
+/// How long discovery listens for Multicast DNS announcements. Servers answer the first query
+/// within a second or so, and resend while the browse goes on, so this allows for a dropped
+/// packet or two on Wi-Fi.
+const DISCOVERY_BROWSE_TIME: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// How long discovery waits for a server announced over Multicast DNS to give its key
 const DISCOVERY_KEY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// A server as announced over Multicast DNS, before its key has been fetched
-#[derive(PartialEq, Eq, Hash)]
 struct Announced {
     name: String,
     description: String,
-    host: String,
+    /// The addresses to try, best first
+    addresses: Vec<Ipv4Addr>,
     port: u16,
     key_hash: [u8; KEY_HASH_BYTES],
     version: Version,
@@ -1059,4 +1080,35 @@ async fn test_srv() {
     println!("Got: {response:?}");
     assert_eq!(response.1, 1122);
     assert_eq!(response.0, "conclave.richardzak.md");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn announced_addresses_are_ipv4_with_loopback_last() {
+        use mdns_sd::ScopedIp;
+
+        let addresses: Vec<ScopedIp> = [
+            "127.0.0.1",
+            "fe80::1",
+            "192.168.1.20",
+            "0.0.0.0",
+            "2001:db8::1",
+            "10.0.0.5",
+            "192.168.1.20",
+        ]
+        .into_iter()
+        .map(|ip| ScopedIp::from(ip.parse::<IpAddr>().unwrap()))
+        .collect();
+        assert_eq!(
+            announced_addresses(&addresses),
+            [
+                Ipv4Addr::new(10, 0, 0, 5),
+                Ipv4Addr::new(192, 168, 1, 20),
+                Ipv4Addr::LOCALHOST
+            ]
+        );
+    }
 }

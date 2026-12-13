@@ -2167,15 +2167,15 @@ impl State {
 
         let self_clone = self.clone();
 
+        let disconnect_bytes = ServerMessagesEncrypted::Disconnect.to_vec();
+        let listener = bind_tcp(SocketAddr::new(self.ip, self.port))?;
+        let relay_handle = self.open_voice_socket(listener.local_addr()?);
+
         if let Some(mdns) = &self_clone.mdns {
             let service = self_clone.mdns_service_info()?;
             trace!("Registering MDNS service...");
             mdns.register(service)?;
         }
-
-        let disconnect_bytes = ServerMessagesEncrypted::Disconnect.to_vec();
-        let listener = TcpListener::bind((self.ip, self.port)).await?;
-        let relay_handle = self.open_voice_socket(listener.local_addr()?).await;
         let accept_handle = tokio::spawn(async move {
             while self_clone.serving.load(Ordering::Relaxed) {
                 match listener.accept().await {
@@ -4215,8 +4215,8 @@ impl State {
     /// Open the media (UDP) socket on the same address and port as the TCP listener and start
     /// relaying voice. Without it the server still runs, just without voice, so a failure is
     /// logged rather than returned.
-    async fn open_voice_socket(&self, addr: SocketAddr) -> Option<tokio::task::JoinHandle<()>> {
-        let listener = match DefaultDatagramListener::bind(addr).await {
+    fn open_voice_socket(&self, addr: SocketAddr) -> Option<tokio::task::JoinHandle<()>> {
+        let listener = match bind_udp(addr) {
             Ok(listener) => listener,
             Err(e) => {
                 warn!(
@@ -5789,31 +5789,24 @@ impl State {
         Ok(())
     }
 
+    /// The Multicast DNS advertisement for this server. It only carries addresses the server
+    /// listens on, as a client connects to whichever one it picks. The server takes one address
+    /// family (see [`bind_tcp`]), so:
+    ///
+    /// - bound to every address of its family (`0.0.0.0` or `::`): each address of that family
+    ///   the machine has, kept up to date as they change, except loopback. Only this machine
+    ///   could use a loopback address, and a client here that heard the server over loopback
+    ///   first would only learn that address, rather than the one to bookmark or share;
+    /// - bound to one address: just that one, on its own interface. For a loopback address only
+    ///   this machine can see the advertisement.
     fn mdns_service_info(&self) -> mdns_sd::Result<ServiceInfo> {
         use base64::Engine;
+        use mdns_sd::{IfKind, IfPredicate};
 
-        let host_name = if self.ip.is_unspecified()
-            && let Ok(networks) = sysinfo::Networks::new_with_refreshed_list()
-        {
-            let mut found_ip = None;
-            'outer: for (_, network) in &networks {
-                if network.total_packets_received() > 0 {
-                    for ip_addr in network.ip_networks() {
-                        if !ip_addr.addr.is_loopback() && !ip_addr.addr.is_multicast() {
-                            found_ip = Some(ip_addr);
-                            break 'outer;
-                        }
-                    }
-                }
-            }
-            if let Some(found_ip) = found_ip {
-                format!("{found_ip}.local.")
-            } else {
-                return Err(mdns_sd::Error::Msg("Failed to find an IP address".into()));
-            }
-        } else {
-            format!("{}.local.", self.ip)
-        };
+        // A name of our own rather than the machine's, which the system's responder owns.
+        // Derived from the key, so it stays the same across restarts and differs between servers
+        // on one machine.
+        let host_name = format!("conclave-{}.local.", &self.public_key.fingerprint()[..12]);
         let key_encoded =
             base64::engine::general_purpose::STANDARD.encode(self.public_key.key_hash());
         let server_name = self.server_name();
@@ -5831,14 +5824,78 @@ impl State {
             conclave_common::MDNS_NAME,
             &server_name,
             &host_name,
-            self.ip,
+            if self.ip.is_unspecified() {
+                &[][..]
+            } else {
+                std::slice::from_ref(&self.ip)
+            },
             self.port,
             &properties[..],
         )?;
-        service = service.enable_addr_auto();
+        match self.ip {
+            bound if bound.is_unspecified() => {
+                service = service.enable_addr_auto();
+                service.set_interfaces(vec![IfKind::Predicate(IfPredicate::new(move |intf| {
+                    advertised_on(bound, intf.ip(), intf.is_loopback())
+                }))]);
+            }
+            ip => {
+                if ip.is_loopback() {
+                    warn!(
+                        "Bound to {ip}, so only this machine can see the Multicast DNS advertisement"
+                    );
+                }
+                service.set_interfaces(vec![IfKind::Addr(ip)]);
+            }
+        }
 
         Ok(service)
     }
+}
+
+/// Whether a server bound to every address of a family (`bound` is `0.0.0.0` or `::`) is
+/// advertised on an interface with `address`: one of its family, and not loopback (see
+/// `State::mdns_service_info`).
+fn advertised_on(bound: IpAddr, address: IpAddr, loopback: bool) -> bool {
+    address.is_ipv4() == bound.is_ipv4() && !loopback
+}
+
+/// A socket for `addr`, taking only the family of `addr`. IPv6 sockets are IPv6 only on every
+/// system, where otherwise Linux and macOS would take IPv4 on `::` too while Windows wouldn't:
+/// a server takes one family, and advertises that (see `State::mdns_service_info`).
+fn new_socket(addr: SocketAddr, ty: socket2::Type) -> std::io::Result<socket2::Socket> {
+    let protocol = if ty == socket2::Type::STREAM {
+        socket2::Protocol::TCP
+    } else {
+        socket2::Protocol::UDP
+    };
+    let socket = socket2::Socket::new(socket2::Domain::for_address(addr), ty, Some(protocol))?;
+    if addr.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
+    // As `tokio::net::TcpListener::bind` does, so a restart doesn't wait out old connections.
+    #[cfg(unix)]
+    if ty == socket2::Type::STREAM {
+        socket.set_reuse_address(true)?;
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    Ok(socket)
+}
+
+/// The server's TCP listener (see [`new_socket`])
+fn bind_tcp(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = new_socket(addr, socket2::Type::STREAM)?;
+    socket.listen(1024)?;
+    TcpListener::from_std(socket.into())
+}
+
+/// The voice socket, taking the same family as the TCP listener (see [`new_socket`])
+fn bind_udp(addr: SocketAddr) -> std::io::Result<DefaultDatagramListener> {
+    let socket = new_socket(addr, socket2::Type::DGRAM)?;
+    Ok(DefaultDatagramListener::from_socket(
+        tokio::net::UdpSocket::from_std(socket.into())?,
+    ))
 }
 
 /// Local admin requests over IPC (see [`ipc`]).
@@ -6532,13 +6589,15 @@ mod tests {
     // https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#assert_is_empty
     #![allow(clippy::assert_is_empty)]
 
+    use crate::{advertised_on, bind_tcp, bind_udp};
     use conclave_common::net::tcp::random_keypair;
     use conclave_common::tracker::TrackerProtocol::AdvertiseServer;
     use conclave_common::tracker::{Advertise, TrackerProtocol};
 
-    use jiff::Timestamp;
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::time::Duration;
+
+    use jiff::Timestamp;
     use tokio::net::TcpStream;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6819,6 +6878,81 @@ mod tests {
         let dns_record = encode_txt(properties.iter());
         println!("DNS record size: {}", dns_record.len());
         assert!(dns_record.len() < 512);
+    }
+
+    /// The advertisement only carries addresses the server listens on.
+    #[test]
+    fn mdns_advertises_what_the_server_is_bound_to() {
+        let tempdir = tempdir::TempDir::new("conclave_testing").unwrap();
+        let advertisement = |ip: IpAddr| {
+            let server_db = tempdir
+                .path()
+                .join(format!("testing_server_{}.db", uuid::Uuid::new_v4()));
+            let (state, _) = crate::State::new(
+                "Name".into(),
+                "Description".into(),
+                ip,
+                None,
+                1010,
+                false,
+                server_db,
+            )
+            .unwrap();
+            state.mdns_service_info().unwrap()
+        };
+        // Every address of a family: filled in from the interfaces of that family when registered.
+        let v4 = advertisement(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        assert!(v4.is_addr_auto());
+        assert!(v4.get_addresses().is_empty());
+        assert!(v4.get_hostname().starts_with("conclave-"));
+        assert!(v4.get_hostname().ends_with(".local."));
+
+        assert!(advertisement(IpAddr::V6(Ipv6Addr::UNSPECIFIED)).is_addr_auto());
+
+        // Which interfaces those come from: the server's family, but not loopback.
+        let any_v4 = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        let any_v6 = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+        let lan_v4 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+        let lan_v6: IpAddr = "2001:db8::10".parse().unwrap();
+        assert!(advertised_on(any_v4, lan_v4, false));
+        assert!(!advertised_on(any_v4, lan_v6, false));
+        assert!(!advertised_on(any_v4, Ipv4Addr::LOCALHOST.into(), true));
+        assert!(advertised_on(any_v6, lan_v6, false));
+        assert!(!advertised_on(any_v6, lan_v4, false));
+        assert!(!advertised_on(any_v6, Ipv6Addr::LOCALHOST.into(), true));
+
+        // One address: just that one.
+        let lan = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+        let one = advertisement(lan);
+        assert!(!one.is_addr_auto());
+        assert_eq!(one.get_addresses().iter().collect::<Vec<_>>(), [&lan]);
+
+        let local = advertisement(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert!(!local.is_addr_auto());
+        assert_eq!(
+            local.get_addresses().iter().collect::<Vec<_>>(),
+            [&IpAddr::V4(Ipv4Addr::LOCALHOST)]
+        );
+    }
+
+    /// A server takes one address family, the same on every system: `::` doesn't take IPv4, and
+    /// `0.0.0.0` doesn't take IPv6.
+    #[tokio::test]
+    async fn listeners_take_only_their_own_family() {
+        let connects = |addr: SocketAddr| async move { TcpStream::connect(addr).await.is_ok() };
+
+        let v6 = bind_tcp((Ipv6Addr::UNSPECIFIED, 0).into()).unwrap();
+        let port = v6.local_addr().unwrap().port();
+        assert!(connects((Ipv6Addr::LOCALHOST, port).into()).await);
+        assert!(!connects((Ipv4Addr::LOCALHOST, port).into()).await);
+
+        let v4 = bind_tcp((Ipv4Addr::UNSPECIFIED, 0).into()).unwrap();
+        let port = v4.local_addr().unwrap().port();
+        assert!(connects((Ipv4Addr::LOCALHOST, port).into()).await);
+        assert!(!connects((Ipv6Addr::LOCALHOST, port).into()).await);
+
+        let voice = bind_udp((Ipv6Addr::UNSPECIFIED, 0).into()).unwrap();
+        assert!(voice.local_addr().unwrap().is_ipv6());
     }
 
     /// The server keeps its ML-DSA key across restarts.
