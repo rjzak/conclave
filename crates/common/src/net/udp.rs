@@ -2,7 +2,7 @@
 
 //! Encrypted datagrams for real-time media.
 //!
-//! Voice and video shouldn't use TCP [`EncryptedStream`](crate::net::EncryptedStream) as one lost
+//! Voice and video shouldn't use TCP [`EncryptedStream`](crate::net::tcp::EncryptedStream) as one lost
 //! segment stalls every packet behind it. This module carries media over UDP instead,
 //! encrypted much like the stream is, but without a handshake of its own. The trust comes from
 //! the TCP session that already exists:

@@ -5,7 +5,7 @@
 //! A [`VoiceSession`] is one stay in a room's voice. It owns the encrypted datagram socket to the
 //! server, an Opus encoder fed 20 ms frames from the microphone, and a [`mixer::Mixer`] that
 //! decodes everyone else for the speakers. Frames are end-to-end encrypted with each sender's own
-//! key (see [`keys`]); see [`conclave_common::voice`] for the protocol.
+//! key (see the private `keys` module); see [`conclave_common::voice`] for the protocol.
 
 mod audio;
 mod keys;

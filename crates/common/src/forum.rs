@@ -15,12 +15,12 @@
 //! poll itself is not a forum idea — see [`crate::poll`] — so the same question
 //! and the same anonymous tally could be asked somewhere else later.
 
+use crate::crypto::identity::{IdentityKey, UserSecret};
+use crate::crypto::pqc::{MlDsaSignature, Signer, Verifier};
 use crate::group::GroupTag;
-use crate::identity::{IdentityKey, UserSecret};
 use crate::poll::NewPoll;
 use crate::reaction::ReactionTally;
 
-use crate::pqc::{MlDsaSignature, Signer, Verifier};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 

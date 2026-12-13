@@ -10,8 +10,8 @@
 
 use conclave_common::TRACKER_DEFAULT_PORT;
 pub use conclave_common::VERSION;
-use conclave_common::identity::IdentityKey;
-use conclave_common::pqc::{Generate, Keypair, MlDsaPrivateKey};
+use conclave_common::crypto::identity::IdentityKey;
+use conclave_common::crypto::pqc::{Generate, Keypair, MlDsaPrivateKey};
 use conclave_common::tracker::{Advertise, SignedServerList, TrackerProtocol};
 
 use std::fmt::{Debug, Display};
@@ -241,8 +241,8 @@ pub struct Keys {
 struct StoredKeys {
     /// ML-DSA 87 private key, stored as the 32-byte seed it is derived from
     #[serde(
-        serialize_with = "conclave_common::serde::serialize_mldsa_private_key",
-        deserialize_with = "conclave_common::serde::deserialize_mldsa_private_key"
+        serialize_with = "conclave_common::crypto::serde::serialize_mldsa_private_key",
+        deserialize_with = "conclave_common::crypto::serde::deserialize_mldsa_private_key"
     )]
     private_key: MlDsaPrivateKey,
 }

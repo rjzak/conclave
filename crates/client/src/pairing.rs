@@ -12,8 +12,8 @@
 //! exchange started. A connection id taken over by someone else, or a peer whose keys change, so
 //! never gets the old key.
 
+use conclave_common::crypto::identity::{UserKey, UserSecret};
 use conclave_common::dm::{self, PairHalf, PairOffer};
-use conclave_common::identity::{UserKey, UserSecret};
 
 use std::collections::HashMap;
 

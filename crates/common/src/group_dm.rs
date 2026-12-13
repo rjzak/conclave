@@ -2,10 +2,9 @@
 
 //! End-to-end encryption for group direct messages.
 //!
-//! One-to-one messages use a key both sides derive with Diffie-Hellman (see
-//! [`crate::dm`]). That doesn't stretch to three or more people, and a key
-//! derived only from members' *public* keys would be one the relaying server
-//! could derive too. Instead:
+//! One-to-one messages use a key each pair of users agrees with ML-KEM (see
+//! [`crate::dm`]). That doesn't stretch to three or more people without sealing
+//! every message once per member. Instead:
 //!
 //! - Whoever starts a group generates a random [`GroupKey`] and sends it to each
 //!   member sealed with the key they already share one-to-one
@@ -28,9 +27,9 @@ use chacha20poly1305::aead::Generate;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+use crate::crypto::identity::IdentityKey;
+use crate::crypto::pqc::{MlDsaPrivateKey, MlDsaSignature, Signer, Verifier};
 use crate::dm;
-use crate::identity::IdentityKey;
-use crate::pqc::{MlDsaPrivateKey, MlDsaSignature, Signer, Verifier};
 
 /// Identifies a group conversation. Chosen at random by whoever starts the
 /// group, so the key can be bound to it before the server has seen it.
@@ -258,7 +257,7 @@ pub fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::UserSecret;
+    use crate::crypto::identity::UserSecret;
     use crate::net::tcp::random_keypair;
 
     /// A signing key and its public half as the roster has it

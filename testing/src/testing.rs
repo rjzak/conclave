@@ -477,7 +477,7 @@ async fn identity_key_required_to_join() {
         profile: String::new(),
         urls: std::collections::BTreeMap::new(),
         auth: None,
-        kem_key: conclave_common::identity::UserSecret::generate()
+        kem_key: conclave_common::crypto::identity::UserSecret::generate()
             .public()
             .kem
             .clone(),

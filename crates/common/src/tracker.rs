@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::identity::IdentityKey;
-use crate::pqc::{EncodedMlDsaSignature, MlDsaPrivateKey, MlDsaSignature, Signer, Verifier};
+use crate::crypto::identity::IdentityKey;
+use crate::crypto::pqc::{
+    EncodedMlDsaSignature, MlDsaPrivateKey, MlDsaSignature, Signer, Verifier,
+};
 
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
@@ -349,8 +351,8 @@ pub struct SignedServerList {
 
     /// Tracker's detached signature over the list
     #[serde(
-        serialize_with = "crate::serde::serialize_mldsa_signature",
-        deserialize_with = "crate::serde::deserialize_mldsa_signature"
+        serialize_with = "crate::crypto::serde::serialize_mldsa_signature",
+        deserialize_with = "crate::crypto::serde::deserialize_mldsa_signature"
     )]
     pub signature: MlDsaSignature,
 }
@@ -466,8 +468,8 @@ impl TrackerProtocol {
 #[cfg(test)]
 mod tests {
     use super::{SignedServerList, TrackerKeyChanged, TrackerProtocol, TrackerWithKey};
-    use crate::identity::IdentityKey;
-    use crate::pqc::{Generate, Keypair, MlDsaPrivateKey};
+    use crate::crypto::identity::IdentityKey;
+    use crate::crypto::pqc::{Generate, Keypair, MlDsaPrivateKey};
 
     use semver::Version;
 

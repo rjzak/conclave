@@ -11,7 +11,7 @@
 //! expanded matrices (tens of kilobytes) and have no `Eq`, while keys are compared, used to look
 //! things up, and sent around in rosters. They are expanded only when used.
 
-use crate::pqc::{
+use crate::crypto::pqc::{
     EncodedMlDsaPublicKey, KEY_HASH_BYTES, KeyExport, KeyInit, Keypair, ML_DSA_PUBLIC_KEY_BYTES,
     ML_DSA_SEED_BYTES, ML_KEM_PUBLIC_KEY_BYTES, ML_KEM_SEED_BYTES, MlDsaPrivateKey, MlDsaPublicKey,
     MlDsaSeed, MlKemPrivateKey, MlKemPublicKey, MlKemSeed,
@@ -44,7 +44,7 @@ fn deserialize_key<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>
             .decode(text)
             .map_err(Error::custom)
     } else {
-        crate::serde::deserialize_bytes(deserializer)
+        crate::crypto::serde::deserialize_bytes(deserializer)
     }
 }
 
@@ -235,8 +235,8 @@ impl UserSecret {
     #[must_use]
     pub fn generate() -> Self {
         Self::from_parts(
-            crate::pqc::Generate::generate(),
-            crate::pqc::Generate::generate(),
+            crate::crypto::pqc::Generate::generate(),
+            crate::crypto::pqc::Generate::generate(),
         )
     }
 
@@ -353,8 +353,8 @@ impl<'de> Deserialize<'de> for UserSecret {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::pqc::{Signer, Verifier};
     use crate::net::tcp::random_keypair;
-    use crate::pqc::{Signer, Verifier};
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
     struct Holder {

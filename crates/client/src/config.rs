@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use conclave_common::identity::UserSecret;
+use conclave_common::crypto::identity::UserSecret;
 use conclave_common::server::ServerKey;
 use conclave_common::tracker::TrackerWithKey;
 

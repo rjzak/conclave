@@ -22,7 +22,7 @@ use std::fmt;
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use conclave_common::pqc::{
+use conclave_common::crypto::pqc::{
     ML_DSA_PUBLIC_KEY_BYTES, ML_DSA_SIGNATURE_BYTES, ML_KEM_CIPHERTEXT_BYTES,
     ML_KEM_PUBLIC_KEY_BYTES,
 };

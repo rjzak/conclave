@@ -318,7 +318,7 @@ pub fn open_key(pairwise: &[u8; 32], room: u16, sealed: &[u8]) -> Result<VoiceKe
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::UserSecret;
+    use crate::crypto::identity::UserSecret;
 
     #[test]
     fn packets_round_trip() {

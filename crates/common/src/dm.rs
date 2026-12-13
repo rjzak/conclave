@@ -19,6 +19,12 @@
 //! sealed separately, so the server relaying them learns only how large the
 //! file claims to be.
 
+use crate::crypto::identity::{UserKey, UserSecret};
+use crate::crypto::pqc::{
+    Decapsulate, Encapsulate, KEY_HASH_BYTES, ML_DSA_SIGNATURE_BYTES, ML_KEM_CIPHERTEXT_BYTES,
+    MlDsaSignature, MlKemCiphertext, Signer, Verifier,
+};
+
 use anyhow::{Result, anyhow, ensure};
 use chacha20poly1305::aead::{Aead, Generate};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
@@ -26,12 +32,6 @@ use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
 use sha2::Sha384;
 use zeroize::Zeroizing;
-
-use crate::identity::{UserKey, UserSecret};
-use crate::pqc::{
-    Decapsulate, Encapsulate, KEY_HASH_BYTES, ML_DSA_SIGNATURE_BYTES, ML_KEM_CIPHERTEXT_BYTES,
-    MlDsaSignature, MlKemCiphertext, Signer, Verifier,
-};
 
 /// HKDF info string, domain-separating the derived key to this use.
 const DM_INFO: &[u8] = b"conclave-direct-message";
@@ -286,7 +286,7 @@ impl DmPayload {
 #[cfg(test)]
 mod tests {
     use super::{PairOffer, accept, combine, decrypt, encrypt, offer, test_pair};
-    use crate::identity::UserSecret;
+    use crate::crypto::identity::UserSecret;
 
     #[test]
     fn both_sides_derive_the_same_key() {

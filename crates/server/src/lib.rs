@@ -22,12 +22,15 @@ use conclave_common::admin::server::{
     AdminForumTopic, AdminTracker, AdminUser, Chatroom, ClientAdminMessagesEncrypted, CreateGroup,
     Group, MAX_BROADCAST_LEN, ServerAdminMessagesEncrypted, is_reserved_red,
 };
+use conclave_common::crypto::identity::{IdentityKey, UserKey};
+use conclave_common::crypto::pqc::{
+    KEY_HASH_BYTES, Keypair, ML_DSA_SEED_BYTES, MlDsaPrivateKey, MlDsaSeed,
+};
 use conclave_common::forum::{
     ForumPost, ForumSignature, ForumThreadInfo, ForumTopic, NewForumPost, NewForumThread,
 };
 use conclave_common::group::GroupTag;
 use conclave_common::group_dm::{GroupId, MAX_GROUP_MEMBERS};
-use conclave_common::identity::{IdentityKey, UserKey};
 use conclave_common::net::DEFAULT_REKEY_INTERVAL;
 use conclave_common::net::tcp::{
     DefaultEncryptedStream, EncryptedRead, EncryptedWrite, random_keypair,
@@ -36,9 +39,6 @@ use conclave_common::net::udp::{
     DefaultDatagramListener, DefaultListenerRead, DefaultListenerWrite, UdpTicket,
 };
 use conclave_common::poll::{NewPoll, Poll, PollOption, PollVote};
-use conclave_common::pqc::{
-    KEY_HASH_BYTES, Keypair, ML_DSA_SEED_BYTES, MlDsaPrivateKey, MlDsaSeed,
-};
 use conclave_common::reaction::{
     MAX_REACTIONS_PER_ITEM, ReactionTally, normalize_emoji, tally_reactions,
 };
@@ -5997,7 +5997,7 @@ impl tracing_subscriber::fmt::MakeWriter<'_> for LogBufferWriter {
 }
 
 /// Initialize tracing for GUI mode so log output goes both to stdout and to the
-/// in-app log window (via [`LOG_BUFFER`]).
+/// in-app log window (via `LOG_BUFFER`).
 #[cfg(feature = "gui")]
 pub fn init_gui_tracing() {
     use tracing_subscriber::prelude::*;

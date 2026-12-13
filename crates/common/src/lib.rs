@@ -22,47 +22,24 @@ pub mod tracker;
 /// Networking utilities
 pub mod net;
 
-/// Post-quantum primitives, from the `RustCrypto` project's `ml-dsa` and `ml-kem` crates
-pub mod pqc;
-
-/// End-to-end encryption for direct messages between users
+// Documented in their own files.
+pub mod crypto;
 pub mod dm;
-
-/// Server and user identity keys
-pub mod identity;
-
-/// End-to-end encryption for group direct messages
-pub mod group_dm;
-
-/// Data structures for the optional file-sharing feature
 pub mod files;
-
-/// Data structures for the optional threaded-discussion (forum) feature
 pub mod forum;
-
-/// Group labels shown alongside whatever a group restricts.
 pub mod group;
-
-/// Voice chat in chatrooms: membership events and the media packet format
+pub mod group_dm;
+pub mod poll;
+pub mod reaction;
+pub mod url;
 pub mod voice;
 
-/// Polls: a question, a handful of options, and an anonymous tally
-pub mod poll;
-
-/// Reactions: an emoji somebody put on a message or a post
-pub mod reaction;
-
-/// Serialization and deserialization utilities for cryptographic keys. Keys stored in config files
-/// are base64-encoded; the `_bytes` variants, along with the signature helpers, keep the same
-/// material as raw bytes for the ML-DSA types sent over the network, which have no `serde`
-/// implementations of their own.
+/// Serialization helpers for types whose own `serde` form doesn't suit the wire (for keys and
+/// signatures, see [`crypto::serde`])
 pub mod serde;
 
 /// Data structures for communicating with the server
 pub mod server;
-
-/// `conclave://` links: where a server is, written so it can be clicked
-pub mod url;
 
 /// The version every Conclave binary reports, worked out once by this crate's
 /// build script and re-exported by the client, server and tracker crates so

@@ -3,8 +3,8 @@
 //! Encrypted TCP socket negotiated using ML-KEM
 
 use super::{DEFAULT_REKEY_INTERVAL, VERSION};
-use crate::identity::IdentityKey;
-use crate::pqc::{
+use crate::crypto::identity::IdentityKey;
+use crate::crypto::pqc::{
     Decapsulate, Encapsulate, Kem, KeyExport, Keypair, ML_DSA_PUBLIC_KEY_BYTES,
     ML_DSA_SIGNATURE_BYTES, ML_KEM_CIPHERTEXT_BYTES, ML_KEM_PUBLIC_KEY_BYTES, MlDsaPrivateKey,
     MlDsaPublicKey, MlDsaSignature, MlKem, MlKemCiphertext, MlKemPublicKey, Verifier,
@@ -277,7 +277,7 @@ impl<const REKEY_INTERVAL: u16> EncryptedStream<REKEY_INTERVAL> {
             stream
                 .write_all(&client_key.verifying_key().encode())
                 .await?;
-            let client_sig = crate::pqc::Signer::sign(client_key, &transcript);
+            let client_sig = crate::crypto::pqc::Signer::sign(client_key, &transcript);
             stream.write_all(&client_sig.encode()).await?;
         } else {
             stream.write_u8(0).await?;
@@ -314,7 +314,7 @@ impl<const REKEY_INTERVAL: u16> EncryptedStream<REKEY_INTERVAL> {
         transcript.extend_from_slice(&pk_buf);
         transcript.extend_from_slice(&ciphertext);
 
-        let sig = crate::pqc::Signer::sign(server_identity, &transcript);
+        let sig = crate::crypto::pqc::Signer::sign(server_identity, &transcript);
 
         // Send ciphertext then signature
         stream.write_all(&ciphertext).await?;

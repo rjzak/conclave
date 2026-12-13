@@ -20,19 +20,17 @@ pub mod config;
 /// Server connection management and protocol handling.
 pub mod conn;
 
-/// End-to-end keys shared with other users
 mod pairing;
 
 /// Tracker key confirmation and warnings shared by the GUI and admin UI.
 pub mod trackerui;
 
-/// Voice chat in chatrooms: the media socket, Opus, and the microphone and speakers
 pub mod voice;
 
 use crate::config::{BookmarkEntry, ClientConfig, KnownHost};
 use crate::conn::ConclaveConnection;
+use conclave_common::crypto::pqc::KEY_HASH_BYTES;
 use conclave_common::net::tcp::{DefaultEncryptedStream, EncryptedStream};
-use conclave_common::pqc::KEY_HASH_BYTES;
 use conclave_common::server::{
     AuthRequest, ClientMessagesEncrypted, ServerInformation, ServerKey, ServerMessagesEncrypted,
     UserAuthentication, unencrypted,

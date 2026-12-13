@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::admin::server::{ClientAdminMessagesEncrypted, ServerAdminMessagesEncrypted};
+use crate::crypto::identity::{KemKey, UserKey};
 use crate::dm::PairOffer;
 use crate::files::FileEntry;
 use crate::forum::{ForumPost, ForumThreadInfo, ForumTopic, NewForumPost, NewForumThread};
 use crate::group::GroupTag;
 use crate::group_dm::GroupId;
-use crate::identity::{KemKey, UserKey};
 use crate::net::udp::UdpTicket;
 use crate::poll::{Poll, PollVote};
 use crate::reaction::ReactionTally;
@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// A server's public key
-pub type ServerKey = crate::identity::IdentityKey;
+pub type ServerKey = crate::crypto::identity::IdentityKey;
 
 /// Protocol for getting the server's public key
 pub mod unencrypted {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use conclave_common::crypto::identity::{UserKey, UserSecret};
 use conclave_common::dm::{self, DmPayload, PairOffer};
 use conclave_common::files::{DirAcl, FileEntry, ShareInfo};
 use conclave_common::forum::{
@@ -8,7 +9,6 @@ use conclave_common::forum::{
 use conclave_common::group_dm::{
     self, GroupId, GroupKey, GroupMessageRef, GroupPayload, MAX_GROUP_MEMBERS,
 };
-use conclave_common::identity::{UserKey, UserSecret};
 use conclave_common::net::tcp::{DefaultEncryptedStream, EncryptedWrite};
 use conclave_common::poll::{NewPoll, Poll, PollVote};
 use conclave_common::reaction::{ReactionTally, normalize_emoji, tally_reactions};
