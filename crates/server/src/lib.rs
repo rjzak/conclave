@@ -356,6 +356,9 @@ pub struct State {
     /// Total visitors
     total_visits: Arc<AtomicU32>,
 
+    /// Incorrect login attempts
+    incorrect_logins: Arc<AtomicU32>,
+
     /// Source of unique per-connection ids.
     next_connection_id: Arc<AtomicU16>,
 
@@ -591,6 +594,7 @@ impl State {
                 tracker_update: Arc::new(tokio::sync::watch::channel(0u64).0),
                 connections: Arc::new(RwLock::new(Vec::new())),
                 total_visits: Arc::new(AtomicU32::new(0)),
+                incorrect_logins: Arc::new(AtomicU32::new(0)),
                 next_connection_id: Arc::new(AtomicU16::new(0)),
                 allow_anonymous: Arc::new(AtomicBool::new(true)), // Database default
                 chat_enabled: Arc::new(AtomicBool::new(false)),   // Database default
@@ -800,6 +804,7 @@ impl State {
             tracker_update: Arc::new(tokio::sync::watch::channel(0u64).0),
             connections: Arc::new(RwLock::new(Vec::new())),
             total_visits: Arc::new(AtomicU32::new(0)),
+            incorrect_logins: Arc::new(AtomicU32::new(0)),
             next_connection_id: Arc::new(AtomicU16::new(0)),
             allow_anonymous: Arc::new(AtomicBool::new(allow_anonymous)),
             chat_enabled: Arc::new(AtomicBool::new(chat_enabled)),
@@ -2314,6 +2319,9 @@ impl State {
                                                         "Failed to send key rejection to {client}: {e}"
                                                     );
                                                 }
+                                                self_clone
+                                                    .incorrect_logins
+                                                    .fetch_add(1, Ordering::Relaxed);
                                                 continue;
                                             };
 
@@ -2355,6 +2363,9 @@ impl State {
                                                             "Failed to send server auth error to {client}: {e}"
                                                         );
                                                     }
+                                                    self_clone
+                                                        .incorrect_logins
+                                                        .fetch_add(1, Ordering::Relaxed);
                                                     continue;
                                                 }
                                             } else if self_clone
@@ -2375,6 +2386,9 @@ impl State {
                                                         "Failed to send server auth error to {client}: {e}"
                                                     );
                                                 }
+                                                self_clone
+                                                    .incorrect_logins
+                                                    .fetch_add(1, Ordering::Relaxed);
                                                 continue;
                                             };
 
@@ -6266,12 +6280,16 @@ impl eframe::App for State {
 
         let connections = futures::executor::block_on(self.connections.read()).len();
         eframe::egui::CentralPanel::default().show(ui, |ui| {
-            ui.label(format!("Current clients: {connections}"));
             ui.label(format!(
                 "Total connections: {}",
                 self.total_visits.load(Ordering::Relaxed)
             ));
-            ui.add_space(8.0);
+            ui.label(format!("Current clients: {connections}"));
+            ui.label(format!(
+                "Incorrect logins: {}",
+                self.incorrect_logins.load(Ordering::Relaxed)
+            ));
+            ui.add_space(4.0);
             ui.separator();
             eframe::egui::widgets::global_theme_preference_buttons(ui);
 
