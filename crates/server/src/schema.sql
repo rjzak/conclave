@@ -11,6 +11,7 @@ CREATE TABLE SERVER_CONFIG (
     allow_anonymous_clients boolean DEFAULT TRUE NOT NULL,
     chat_enabled boolean DEFAULT TRUE NOT NULL,
     forums_enabled boolean DEFAULT TRUE NOT NULL,
+    voice_enabled boolean DEFAULT TRUE NOT NULL,
     max_upload_size integer, -- NULL means uploads are uncapped
     max_connections integer, -- NULL means unlimited concurrent connections
     banner blob -- optional banner image (PNG, exactly 512x128), or NULL

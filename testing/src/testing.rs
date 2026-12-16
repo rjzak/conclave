@@ -2536,7 +2536,7 @@ async fn a_tracker_whose_key_changed_is_not_used() {
     })
     .await;
     assert_eq!(client.list_servers_from_trackers().await.unwrap().len(), 1);
-    assert!(!server.admin_list_trackers().await[0].key_changed);
+    assert!(!server.admin_list_trackers().await.unwrap()[0].key_changed);
 
     // Replace the tracker with one using a different key at the same address.
     first_runtime.shutdown_background();
@@ -2553,13 +2553,13 @@ async fn a_tracker_whose_key_changed_is_not_used() {
 
     // The server notices on its next connection and tells the admin.
     for _ in 0..150 {
-        if server.admin_list_trackers().await[0].key_changed {
+        if server.admin_list_trackers().await.unwrap()[0].key_changed {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert!(
-        server.admin_list_trackers().await[0].key_changed,
+        server.admin_list_trackers().await.unwrap()[0].key_changed,
         "the server never noticed the key change"
     );
     assert!(
@@ -2657,7 +2657,7 @@ async fn an_admin_confirms_the_tracker_key_the_server_fetched() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert_eq!(tracker.servers().servers.len(), 1);
-    let saved = server.admin_list_trackers().await;
+    let saved = server.admin_list_trackers().await.unwrap();
     assert_eq!(saved.len(), 1);
     assert_eq!(saved[0].tracker.fingerprint(), expected);
     assert!(!saved[0].key_changed);
@@ -2862,6 +2862,37 @@ async fn voice_reaches_the_rest_of_the_room() {
     let notice = eventually("the refusal", || ada.voice_notice()).await;
     assert!(notice.contains("can't join"), "{notice}");
     assert_eq!(ada.voice_room(), None);
+
+    // Disabling voice ends everyone's voice, tells clients, and refuses joins.
+    ada.clear_voice_notice();
+    grace.clear_voice_notice();
+    server.set_voice_enabled(false).await.unwrap();
+    assert!(!server.voice_enabled());
+    eventually("Grace's voice to end with voice disabled", || {
+        grace.voice_room().is_none().then_some(())
+    })
+    .await;
+    assert!(grace.voice_notice().unwrap().contains("Voice was disabled"));
+    eventually("clients to see voice disabled", || {
+        let info = ada.server_info();
+        (!info.voice_enabled && !info.voice_allowed && info.chat_enabled).then_some(())
+    })
+    .await;
+    ada.voice_join(0).await.unwrap();
+    let notice = eventually("the refusal with voice disabled", || ada.voice_notice()).await;
+    assert!(notice.contains("Voice is disabled"), "{notice}");
+    assert_eq!(ada.voice_room(), None);
+
+    // Turned back on, voice works again.
+    server.set_voice_enabled(true).await.unwrap();
+    eventually("clients to see voice enabled", || {
+        let info = grace.server_info();
+        (info.voice_enabled && info.voice_allowed).then_some(())
+    })
+    .await;
+    grace.clear_voice_notice();
+    grace.voice_join(0).await.unwrap();
+    eventually("Grace back in voice", || grace.voice_room()).await;
 
     // Disabling chat ends everyone's voice.
     server.set_chat_enabled(false).await.unwrap();

@@ -388,6 +388,10 @@ pub struct State {
     /// `None` means voice is unavailable.
     voice_socket: Arc<std::sync::RwLock<Option<(DefaultListenerWrite, u16)>>>,
 
+    /// Whether an admin allows voice in chatrooms. Voice also needs chat
+    /// enabled and the media socket open; see [`Self::voice_enabled`].
+    voice_allowed: Arc<AtomicBool>,
+
     /// Whether threaded discussions (forums) are enabled on the server
     forums_enabled: Arc<AtomicBool>,
 
@@ -609,6 +613,7 @@ impl State {
                 voice_rooms: Arc::new(std::sync::Mutex::new(VoiceRooms::default())),
                 voice_socket: Arc::new(std::sync::RwLock::new(None)),
                 forums_enabled: Arc::new(AtomicBool::new(false)), // Database default
+                voice_allowed: Arc::new(AtomicBool::new(true)),   // Database default
                 forum_viewers: Arc::new(RwLock::new(HashMap::new())),
                 next_chat_message_id: Arc::new(AtomicU32::new(0)),
                 dm_transfers: Arc::new(RwLock::new(HashMap::new())),
@@ -681,10 +686,11 @@ impl State {
             max_upload_size,
             max_connections,
             banner,
+            voice_allowed,
         ) = {
             let conn = Connection::open(&sqlite_path)?;
             let mut stmt = conn
-                .prepare("SELECT name, description, key, version, advertised_domain, allow_anonymous_clients, chat_enabled, forums_enabled, max_upload_size, max_connections, banner FROM SERVER_CONFIG")?;
+                .prepare("SELECT name, description, key, version, advertised_domain, allow_anonymous_clients, chat_enabled, forums_enabled, max_upload_size, max_connections, banner, voice_enabled FROM SERVER_CONFIG")?;
             let (
                 name,
                 description,
@@ -697,6 +703,7 @@ impl State {
                 max_upload_size,
                 max_connections,
                 banner,
+                voice_allowed,
             ) = stmt.query_row([], |row| {
                 let name: String = row.get(0)?;
                 let description: String = row.get(1)?;
@@ -709,6 +716,7 @@ impl State {
                 let max_upload_size: Option<u64> = row.get(8)?;
                 let max_connections: Option<u16> = row.get(9)?;
                 let banner: Option<Vec<u8>> = row.get(10)?;
+                let voice_allowed: bool = row.get(11)?;
                 Ok((
                     name,
                     description,
@@ -721,6 +729,7 @@ impl State {
                     max_upload_size,
                     max_connections,
                     banner,
+                    voice_allowed,
                 ))
             })?;
 
@@ -778,6 +787,7 @@ impl State {
                 max_upload_size,
                 max_connections,
                 banner,
+                voice_allowed,
             )
         };
 
@@ -822,6 +832,7 @@ impl State {
             voice_rooms: Arc::new(std::sync::Mutex::new(VoiceRooms::default())),
             voice_socket: Arc::new(std::sync::RwLock::new(None)),
             forums_enabled: Arc::new(AtomicBool::new(forums_enabled)),
+            voice_allowed: Arc::new(AtomicBool::new(voice_allowed)),
             forum_viewers: Arc::new(RwLock::new(HashMap::new())),
             next_chat_message_id: Arc::new(AtomicU32::new(0)),
             dm_transfers: Arc::new(RwLock::new(HashMap::new())),
@@ -1772,18 +1783,93 @@ impl State {
         self.trackers.read().await.clone()
     }
 
-    /// (Admin) The configured trackers, with whether each one's key has changed.
-    pub async fn admin_list_trackers(&self) -> Vec<AdminTracker> {
-        let changed = self.tracker_key_changed.read().await;
-        self.trackers
-            .read()
-            .await
-            .iter()
-            .map(|tracker| AdminTracker {
-                tracker: tracker.clone(),
-                key_changed: changed.contains(tracker),
+    /// (Admin) The configured trackers, enabled ones first, with whether each
+    /// one's key has changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the disabled trackers can't be read from the
+    /// database.
+    pub async fn admin_list_trackers(&self) -> Result<Vec<AdminTracker>> {
+        let mut list: Vec<AdminTracker> = {
+            let changed = self.tracker_key_changed.read().await;
+            self.trackers
+                .read()
+                .await
+                .iter()
+                .map(|tracker| AdminTracker {
+                    tracker: tracker.clone(),
+                    key_changed: changed.contains(tracker),
+                    enabled: true,
+                })
+                .collect()
+        };
+
+        let disabled = self
+            .sqlite
+            .conn(|conn| {
+                conn.prepare("SELECT host, port, key FROM TRACKER WHERE enabled = false")?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                    .collect::<async_sqlite::rusqlite::Result<Vec<(String, u16, String)>>>()
             })
-            .collect()
+            .await?;
+        for row in disabled {
+            list.push(AdminTracker {
+                tracker: TrackerWithKey::try_from(row)?,
+                key_changed: false,
+                enabled: false,
+            });
+        }
+        Ok(list)
+    }
+
+    /// (Admin) Enable or disable a configured tracker. A disabled tracker
+    /// keeps its saved key but isn't advertised to, including after a
+    /// restart; enabling it starts advertising again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no such tracker is configured, or on a database
+    /// failure.
+    pub async fn set_tracker_enabled(&self, tracker: &Tracker, enabled: bool) -> Result<()> {
+        if !enabled {
+            return self.disable_tracker(tracker).await;
+        }
+        if self.trackers.read().await.iter().any(|t| t == tracker) {
+            return Ok(()); // already enabled
+        }
+
+        let host = tracker.host.clone();
+        let port = tracker.port;
+        let row = self
+            .sqlite
+            .conn(move |conn| {
+                conn.query_row(
+                    "UPDATE TRACKER SET enabled = true WHERE host = ?1 AND port = ?2 RETURNING host, port, key",
+                    params![host, port],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+            })
+            .await?;
+        let Some(row) = row else {
+            bail!(
+                "Tracker {}:{} is not configured",
+                tracker.host,
+                tracker.port
+            );
+        };
+        let tracker = TrackerWithKey::try_from(row)?;
+        {
+            let mut trackers = self.trackers.write().await;
+            if !trackers.iter().any(|t| t == &tracker) {
+                trackers.push(tracker.clone());
+            }
+        }
+        if self.serving.load(Ordering::Relaxed) {
+            self.spawn_advertiser(tracker);
+        }
+        Ok(())
     }
 
     /// (Admin) Add a tracker with a key the admin has already confirmed, then
@@ -1846,17 +1932,31 @@ impl State {
                 .await
                 .retain(|t| t != &tracker);
         }
-        self.persist_trackers().await
+        self.persist_trackers().await?;
+
+        // Saving the list leaves disabled trackers alone, so delete this one
+        // in case it's disabled.
+        let host = host.to_string();
+        self.sqlite
+            .conn(move |conn| {
+                conn.execute(
+                    "DELETE FROM TRACKER WHERE host = ?1 AND port = ?2",
+                    params![host, port],
+                )
+            })
+            .await?;
+        Ok(())
     }
 
     /// Stop advertising to a tracker and mark it disabled in the database,
     /// keeping its row (and saved key) rather than deleting it. Disabled
-    /// trackers aren't loaded at startup; adding the tracker again re-enables it.
+    /// trackers aren't loaded at startup; enabling the tracker, or adding it
+    /// again, turns it back on.
     ///
     /// # Errors
     ///
     /// Returns an error on a database failure.
-    async fn disable_tracker(&self, tracker: &TrackerWithKey) -> Result<()> {
+    async fn disable_tracker(&self, tracker: &Tracker) -> Result<()> {
         {
             let mut trackers = self.trackers.write().await;
             trackers.retain(|t| t != tracker);
@@ -2166,7 +2266,8 @@ impl State {
                                     "Tracker {name} is public and won't list a server at a private address ({}); disabling it",
                                     self.url
                                 );
-                                if let Err(e) = self.disable_tracker(tracker).await {
+                                let host_port: Tracker = (tracker.host.clone(), tracker.port).into();
+                                if let Err(e) = self.disable_tracker(&host_port).await {
                                     error!("Failed to disable tracker {name}: {e}");
                                 }
                                 return;
@@ -3224,9 +3325,10 @@ impl State {
             ServerAdminMessagesEncrypted::RemoveUserFromGroup(m) => {
                 self.remove_user_from_group(m.uid, m.gid).await.map(|()| ok)
             }
-            ServerAdminMessagesEncrypted::ListTrackers => Ok(
-                ClientAdminMessagesEncrypted::TrackersResponse(self.admin_list_trackers().await),
-            ),
+            ServerAdminMessagesEncrypted::ListTrackers => self
+                .admin_list_trackers()
+                .await
+                .map(ClientAdminMessagesEncrypted::TrackersResponse),
             ServerAdminMessagesEncrypted::FetchTrackerKey(tracker) => tracker
                 .as_with_key()
                 .await
@@ -3236,6 +3338,10 @@ impl State {
             }
             ServerAdminMessagesEncrypted::RemoveTracker(tracker) => self
                 .remove_tracker_host(&tracker.host, tracker.port)
+                .await
+                .map(|()| ok),
+            ServerAdminMessagesEncrypted::SetTrackerEnabled { tracker, enabled } => self
+                .set_tracker_enabled(&tracker, enabled)
                 .await
                 .map(|()| ok),
             ServerAdminMessagesEncrypted::KickUser(id) => self.kick_user(id).await.map(|()| ok),
@@ -3257,6 +3363,9 @@ impl State {
             }
             ServerAdminMessagesEncrypted::SetForumsEnabled(enabled) => {
                 self.set_forums_enabled(enabled).await.map(|()| ok)
+            }
+            ServerAdminMessagesEncrypted::SetVoiceEnabled(enabled) => {
+                self.set_voice_enabled(enabled).await.map(|()| ok)
             }
             ServerAdminMessagesEncrypted::ListForumTopics => self
                 .admin_list_forum_topics()
@@ -3337,6 +3446,7 @@ impl State {
             forums_enabled: self.forums_enabled.load(Ordering::Relaxed),
             sharing_enabled: self.share_directory.is_some(),
             voice_enabled: self.voice_enabled(),
+            voice_allowed: self.voice_allowed(),
         }
     }
 
@@ -4287,10 +4397,39 @@ impl State {
             .clone()
     }
 
-    /// Whether chatrooms have voice: chat is on and the media socket is open.
+    /// Whether chatrooms have voice: chat is on, an admin allows voice, and
+    /// the media socket is open.
     #[must_use]
     pub fn voice_enabled(&self) -> bool {
-        self.chat_enabled() && self.voice_socket().is_some()
+        self.chat_enabled() && self.voice_allowed() && self.voice_socket().is_some()
+    }
+
+    /// Whether an admin allows voice, whether or not it's available.
+    #[inline]
+    #[must_use]
+    pub fn voice_allowed(&self) -> bool {
+        self.voice_allowed.load(Ordering::Relaxed)
+    }
+
+    /// (Admin) Allow or forbid voice in chatrooms. Forbidding it ends every
+    /// voice session.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on a database failure.
+    pub async fn set_voice_enabled(&self, enabled: bool) -> Result<()> {
+        self.sqlite
+            .conn(move |conn| {
+                conn.execute("UPDATE SERVER_CONFIG SET voice_enabled = ?1;", [enabled])
+            })
+            .await?;
+        self.voice_allowed.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            self.voice_end(None, "Voice was disabled").await;
+        }
+        // Tell clients so they show or hide their voice controls.
+        self.broadcast_server_info().await;
+        Ok(())
     }
 
     /// Open the media (UDP) socket on the same address and port as the TCP listener and start
@@ -4380,6 +4519,11 @@ impl State {
         };
         if !self.chat_enabled() {
             self.send_to_connection(user.id, &refuse("Chat is disabled on this server"))
+                .await;
+            return;
+        }
+        if !self.voice_allowed() {
+            self.send_to_connection(user.id, &refuse("Voice is disabled on this server"))
                 .await;
             return;
         }
@@ -6931,9 +7075,39 @@ mod tests {
         server_process.abort();
         tracker_process.abort();
 
-        // Not loaded again on restart.
+        // Not loaded again on restart, but still shown to the admin.
         let reloaded = crate::State::load(localhost, server_port, false, &server_db).unwrap();
         assert!(reloaded.list_trackers().await.is_empty());
+        let listed = reloaded.admin_list_trackers().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].tracker.port, tracker_port);
+        assert!(!listed[0].enabled);
+
+        // The admin can turn it back on, and off again.
+        let host_port: conclave_common::tracker::Tracker = (localhost, tracker_port).into();
+        reloaded
+            .set_tracker_enabled(&host_port, true)
+            .await
+            .unwrap();
+        assert_eq!(reloaded.list_trackers().await.len(), 1);
+        assert!(reloaded.admin_list_trackers().await.unwrap()[0].enabled);
+        reloaded
+            .set_tracker_enabled(&host_port, false)
+            .await
+            .unwrap();
+        assert!(reloaded.list_trackers().await.is_empty());
+        assert!(!reloaded.admin_list_trackers().await.unwrap()[0].enabled);
+
+        // Enabling a tracker that was never added is an error.
+        let unknown: conclave_common::tracker::Tracker = (localhost, 1).into();
+        assert!(reloaded.set_tracker_enabled(&unknown, true).await.is_err());
+
+        // Removing a disabled tracker deletes it.
+        reloaded
+            .remove_tracker_host(&localhost.to_string(), tracker_port)
+            .await
+            .unwrap();
+        assert!(reloaded.admin_list_trackers().await.unwrap().is_empty());
     }
 
     /// The blocked list applies to a server started from an existing database, not only a new one.

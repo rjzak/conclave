@@ -61,14 +61,27 @@ pub enum ServerAdminMessagesEncrypted {
     /// advertises to it while its signed server list verifies with this key.
     AddTracker(TrackerWithKey),
 
-    /// Remove a tracker by host and port.
+    /// Remove a tracker by host and port, enabled or not.
     RemoveTracker(Tracker),
+
+    /// Enable or disable a configured tracker by host and port. A disabled
+    /// tracker keeps its saved key, but the server doesn't advertise to it.
+    SetTrackerEnabled {
+        /// The tracker to change
+        tracker: Tracker,
+        /// Whether the server should advertise to it
+        enabled: bool,
+    },
 
     /// Kick a connected user by connection id.
     KickUser(u16),
 
     /// Enable or disable chat on the server.
     SetChatEnabled(bool),
+
+    /// Allow or forbid voice in chatrooms. Forbidding it ends every voice
+    /// session.
+    SetVoiceEnabled(bool),
 
     /// Request the list of chatrooms and their group restrictions.
     ListChatrooms,
@@ -215,6 +228,11 @@ pub struct AdminTracker {
     /// The tracker's server list didn't verify with the saved key on its last
     /// connection, so the server isn't advertising to it.
     pub key_changed: bool,
+
+    /// Whether the server advertises to this tracker. A disabled tracker was
+    /// turned off by an admin, or by the server when a public tracker refused
+    /// to list it.
+    pub enabled: bool,
 }
 
 /// Server-wide limits an administrator can view and change.

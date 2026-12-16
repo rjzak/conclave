@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Trackers tab: add and remove the trackers this server advertises to.
+//! Trackers tab: add, remove, enable and disable the trackers this server
+//! advertises to. A disabled tracker keeps its saved key; the server disables
+//! one by itself when a public tracker refuses to list it.
 //!
 //! Adding works like SSH's first connection to a host: the server fetches the
 //! tracker's key, the admin checks it in the same confirmation the client uses
@@ -10,9 +12,51 @@
 
 use crate::conn::ConclaveConnection;
 use crate::trackerui::{confirm_tracker_key, tracker_key_changed_label};
+use conclave_common::admin::server::AdminTracker;
 use conclave_common::{DEFAULT_TRACKER, TRACKER_DEFAULT_PORT, is_default_tracker};
 
 use eframe::egui;
+
+/// What the admin clicked on a tracker's row.
+enum RowAction {
+    /// Enable (`true`) or disable (`false`) the tracker.
+    SetEnabled(bool),
+    /// Remove the tracker.
+    Remove,
+}
+
+/// Render one configured tracker: its address, its state, and its buttons.
+fn tracker_row(ui: &mut egui::Ui, entry: &AdminTracker) -> Option<RowAction> {
+    let tracker = &entry.tracker;
+    let mut action = None;
+    ui.horizontal(|ui| {
+        let name = egui::RichText::new(tracker.as_string()).monospace();
+        let name = if entry.enabled { name } else { name.weak() };
+        ui.label(name).on_hover_text(format!(
+            "Key fingerprint (SHA256): {}",
+            tracker.fingerprint()
+        ));
+        if !entry.enabled {
+            ui.label(egui::RichText::new("Disabled").weak().italics())
+                .on_hover_text(
+                    "The server doesn't advertise to this tracker. It may have been \
+                     disabled by an admin, or by the server when a public tracker \
+                     refused to list a server at a private address.",
+                );
+        }
+        if entry.key_changed {
+            tracker_key_changed_label(ui);
+        }
+        let toggle = if entry.enabled { "Disable" } else { "Enable" };
+        if ui.small_button(toggle).clicked() {
+            action = Some(RowAction::SetEnabled(!entry.enabled));
+        }
+        if ui.small_button("Remove").clicked() {
+            action = Some(RowAction::Remove);
+        }
+    });
+    action
+}
 
 /// Render the trackers tab.
 pub fn ui(ui: &mut egui::Ui, conn: &ConclaveConnection, key: &str) {
@@ -30,6 +74,7 @@ pub fn ui(ui: &mut egui::Ui, conn: &ConclaveConnection, key: &str) {
     // Host and port whose key to fetch, from the form or the default button.
     let mut fetch_key: Option<(String, u16)> = None;
     let mut remove_tracker: Option<(String, u16)> = None;
+    let mut set_enabled: Option<(String, u16, bool)> = None;
 
     ui.horizontal(|ui| {
         ui.label("Add:");
@@ -51,20 +96,15 @@ pub fn ui(ui: &mut egui::Ui, conn: &ConclaveConnection, key: &str) {
         ui.label(egui::RichText::new("No trackers configured.").weak());
     }
     for entry in &trackers {
-        let tracker = &entry.tracker;
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(tracker.as_string()).monospace())
-                .on_hover_text(format!(
-                    "Key fingerprint (SHA256): {}",
-                    tracker.fingerprint()
-                ));
-            if entry.key_changed {
-                tracker_key_changed_label(ui);
+        match tracker_row(ui, entry) {
+            Some(RowAction::SetEnabled(enabled)) => {
+                set_enabled = Some((entry.tracker.host.clone(), entry.tracker.port, enabled));
             }
-            if ui.small_button("Remove").clicked() {
-                remove_tracker = Some((tracker.host.clone(), tracker.port));
+            Some(RowAction::Remove) => {
+                remove_tracker = Some((entry.tracker.host.clone(), entry.tracker.port));
             }
-        });
+            None => {}
+        }
     }
     if !trackers.iter().any(|t| is_default_tracker(&t.tracker.host)) {
         ui.add_space(4.0);
@@ -108,6 +148,16 @@ pub fn ui(ui: &mut egui::Ui, conn: &ConclaveConnection, key: &str) {
         let conn = conn.clone();
         tokio::spawn(async move {
             let _ = conn.admin_remove_tracker(host_value, port_value).await;
+            let _ = conn.admin_list_trackers().await;
+        });
+    }
+
+    if let Some((host_value, port_value, enabled)) = set_enabled {
+        let conn = conn.clone();
+        tokio::spawn(async move {
+            let _ = conn
+                .admin_set_tracker_enabled(host_value, port_value, enabled)
+                .await;
             let _ = conn.admin_list_trackers().await;
         });
     }

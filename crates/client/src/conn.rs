@@ -3765,6 +3765,29 @@ impl ConclaveConnection {
         .await
     }
 
+    /// (Admin) Enable or disable a configured tracker by host and port.
+    ///
+    /// # Errors
+    ///
+    /// Network errors are possible.
+    pub async fn admin_set_tracker_enabled(
+        &self,
+        host: String,
+        port: u16,
+        enabled: bool,
+    ) -> Result<()> {
+        self.send_request(
+            &ServerMessagesEncrypted::AdministrativeRequest(
+                ServerAdminMessagesEncrypted::SetTrackerEnabled {
+                    tracker: Tracker { host, port },
+                    enabled,
+                },
+            )
+            .to_vec(),
+        )
+        .await
+    }
+
     /// (Admin) Kick a connected user by connection id.
     ///
     /// # Errors
@@ -3805,6 +3828,21 @@ impl ConclaveConnection {
         self.send_request(
             &ServerMessagesEncrypted::AdministrativeRequest(
                 ServerAdminMessagesEncrypted::ListChatrooms,
+            )
+            .to_vec(),
+        )
+        .await
+    }
+
+    /// (Admin) Allow or forbid voice in chatrooms.
+    ///
+    /// # Errors
+    ///
+    /// Network errors are possible.
+    pub async fn admin_set_voice_enabled(&self, enabled: bool) -> Result<()> {
+        self.send_request(
+            &ServerMessagesEncrypted::AdministrativeRequest(
+                ServerAdminMessagesEncrypted::SetVoiceEnabled(enabled),
             )
             .to_vec(),
         )

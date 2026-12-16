@@ -151,8 +151,14 @@ pub struct ServerInformation {
     /// Whether the server exposes a shared file directory
     pub sharing_enabled: bool,
 
-    /// Whether chatrooms have voice: chat is enabled and the server has its media (UDP) socket.
+    /// Whether chatrooms have voice: chat is enabled, an admin allows voice,
+    /// and the server has its media (UDP) socket.
     pub voice_enabled: bool,
+
+    /// Whether an admin allows voice. Voice may still be unavailable, if chat
+    /// is disabled or the media socket couldn't be opened; see
+    /// [`Self::voice_enabled`].
+    pub voice_allowed: bool,
 }
 
 /// A chatroom the user is allowed to see and join.

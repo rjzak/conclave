@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Chat tab: enable/disable chat and manage chatrooms and their group
-//! restrictions.
+//! Chat tab: enable/disable chat and voice, and manage chatrooms and their
+//! group restrictions.
 
 use std::collections::HashSet;
 
@@ -24,6 +24,7 @@ pub fn ui(ui: &mut egui::Ui, conn: &ConclaveConnection, key: &str) {
 
     // Actions are flagged during rendering and performed afterwards.
     let mut chat_toggle: Option<bool> = None;
+    let mut voice_toggle: Option<bool> = None;
     let mut chat_save = false;
     let mut chat_delete: Option<u16> = None;
     let mut chat_edit_load: Option<u16> = None;
@@ -32,6 +33,27 @@ pub fn ui(ui: &mut egui::Ui, conn: &ConclaveConnection, key: &str) {
     let mut enabled = info.chat_enabled;
     if ui.checkbox(&mut enabled, "Enable chat").changed() {
         chat_toggle = Some(enabled);
+    }
+    // Voice happens in chatrooms, so it can only be used while chat is on.
+    let mut voice = info.voice_allowed;
+    ui.add_enabled_ui(info.chat_enabled, |ui| {
+        if ui
+            .checkbox(&mut voice, "Enable voice")
+            .on_disabled_hover_text("Voice needs chat to be enabled.")
+            .changed()
+        {
+            voice_toggle = Some(voice);
+        }
+    });
+    if info.chat_enabled && info.voice_allowed && !info.voice_enabled {
+        ui.label(
+            egui::RichText::new(
+                "Voice is unavailable: the server couldn't open its UDP port. \
+                 See the server's log.",
+            )
+            .weak()
+            .small(),
+        );
     }
     ui.separator();
 
@@ -123,6 +145,12 @@ pub fn ui(ui: &mut egui::Ui, conn: &ConclaveConnection, key: &str) {
         let conn = conn.clone();
         tokio::spawn(async move {
             let _ = conn.admin_set_chat_enabled(enabled).await;
+        });
+    }
+    if let Some(enabled) = voice_toggle {
+        let conn = conn.clone();
+        tokio::spawn(async move {
+            let _ = conn.admin_set_voice_enabled(enabled).await;
         });
     }
     // Load an existing room into the edit form.
