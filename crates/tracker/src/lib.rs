@@ -12,7 +12,7 @@ use conclave_common::TRACKER_DEFAULT_PORT;
 pub use conclave_common::VERSION;
 use conclave_common::crypto::identity::IdentityKey;
 use conclave_common::crypto::pqc::{Generate, Keypair, MlDsaPrivateKey};
-use conclave_common::tracker::{Advertise, SignedServerList, TrackerProtocol};
+use conclave_common::tracker::{Advertise, ServerAdvertisement, SignedServerList, TrackerProtocol};
 
 use std::fmt::{Debug, Display};
 use std::fs::OpenOptions;
@@ -64,6 +64,9 @@ pub struct TrackerConfig {
     /// a save is required.
     pub keys: Keys,
 
+    /// A public tracker won't list servers from non-public IPs
+    pub public: bool,
+
     /// If the keys were just generated so the config needs to be saved
     needs_saving: bool,
 
@@ -80,6 +83,9 @@ struct TrackerConfigSerde {
 
     #[serde(default = "default_port")]
     port: u16,
+
+    #[serde(default)]
+    public: bool,
 
     #[serde(default)]
     pub keys: Option<Keys>,
@@ -101,6 +107,7 @@ impl From<TrackerConfigSerde> for TrackerConfig {
         Self {
             ip: config.ip,
             port: config.port,
+            public: config.public,
             keys,
             needs_saving,
             blocked: config.blocked,
@@ -113,6 +120,7 @@ impl From<TrackerConfig> for TrackerConfigSerde {
         Self {
             ip: config.ip,
             port: config.port,
+            public: config.public,
             keys: Some(config.keys),
             blocked: config.blocked,
         }
@@ -218,6 +226,7 @@ impl Default for TrackerConfig {
         Self {
             ip: default_ip(),
             port: default_port(),
+            public: false,
             keys: Keys::default(),
             needs_saving: true,
             blocked: Vec::new(),
@@ -305,6 +314,9 @@ pub struct State {
     /// Port to listen on
     port: u16,
 
+    /// A publicly-accessible tracker
+    public: bool,
+
     /// Number of times the tracker has been asked for a server listing
     queries: Arc<AtomicU32>,
 
@@ -326,6 +338,7 @@ impl Clone for State {
             changes: self.changes.clone(),
             ip: self.ip,
             port: self.port,
+            public: self.public,
             queries: self.queries.clone(),
             serving: self.serving.clone(),
             keys: self.keys.clone(),
@@ -336,14 +349,20 @@ impl Clone for State {
 
 impl From<TrackerConfig> for State {
     fn from(config: TrackerConfig) -> Self {
-        Self::new(config.ip, config.port, config.keys, config.blocked)
+        Self::new(
+            config.ip,
+            config.port,
+            config.public,
+            config.keys,
+            config.blocked,
+        )
     }
 }
 
 impl State {
     /// Create a new Tracker object
     #[must_use]
-    pub fn new(ip: IpAddr, port: u16, keys: Keys, blocked: Vec<IpNetwork>) -> Self {
+    pub fn new(ip: IpAddr, port: u16, public: bool, keys: Keys, blocked: Vec<IpNetwork>) -> Self {
         let (changes, _) = watch::channel(0u64);
         Self {
             servers: Arc::new(DashMap::new()),
@@ -351,6 +370,7 @@ impl State {
             changes: Arc::new(changes),
             ip,
             port,
+            public,
             queries: Arc::new(AtomicU32::new(0)),
             serving: Arc::new(AtomicBool::new(false)),
             keys: Arc::new(keys),
@@ -432,11 +452,18 @@ impl State {
                     self.run_subscriber(&mut socket).await;
                     break;
                 }
-                TrackerProtocol::AdvertiseServer(advertise) => {
-                    self.run_advertiser(&mut socket, advertise, client).await;
+                TrackerProtocol::AdvertiseServer(advertisement) => {
+                    if self.refuses(&advertisement, client) {
+                        Self::refuse(&mut socket, client).await;
+                    } else {
+                        self.run_advertiser(&mut socket, advertisement, client)
+                            .await;
+                    }
                     break;
                 }
-                TrackerProtocol::TrackerKey(_) | TrackerProtocol::ServersList(_) => {}
+                TrackerProtocol::TrackerKey(_)
+                | TrackerProtocol::ServersList(_)
+                | TrackerProtocol::TrackerWontListPrivateServer => {}
             }
         }
     }
@@ -485,15 +512,25 @@ impl State {
     /// Serve an advertiser: register the server for the lifetime of the
     /// connection, applying any updated advertisements in place, and remove it
     /// the moment the connection closes.
-    async fn run_advertiser(&self, socket: &mut TcpStream, first: Advertise, client: SocketAddr) {
+    async fn run_advertiser(
+        &self,
+        socket: &mut TcpStream,
+        first: ServerAdvertisement,
+        client: SocketAddr,
+    ) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.servers.insert(id, Self::fixup_url(first, client));
+        self.servers.insert(id, first.to_advertise(client.ip()));
         self.bump();
 
         loop {
             match TrackerProtocol::receive(socket).await {
                 Ok(TrackerProtocol::AdvertiseServer(update)) => {
-                    self.servers.insert(id, Self::fixup_url(update, client));
+                    // An update can't move the server somewhere we wouldn't list.
+                    if self.refuses(&update, client) {
+                        Self::refuse(socket, client).await;
+                        break;
+                    }
+                    self.servers.insert(id, update.to_advertise(client.ip()));
                     self.bump();
                 }
                 // Ignore anything else the advertiser might send.
@@ -508,12 +545,22 @@ impl State {
         tracing::info!("Advertiser {client} disconnected; server removed from tracker");
     }
 
-    /// Replace an unspecified advertised address with the peer's actual address.
-    fn fixup_url(mut advertise: Advertise, client: SocketAddr) -> Advertise {
-        if advertise.url.contains("0.0.0.0") {
-            advertise.url = advertise.url.replace("0.0.0.0", &client.ip().to_string());
+    /// Whether this tracker won't list a server: a public tracker lists only
+    /// servers that can be reached from the internet.
+    #[inline]
+    fn refuses(&self, advertisement: &ServerAdvertisement, client: SocketAddr) -> bool {
+        self.public && advertisement.is_private(client.ip())
+    }
+
+    /// Tell a server we won't list it, so it stops advertising to us.
+    async fn refuse(socket: &mut TcpStream, client: SocketAddr) {
+        tracing::info!("Refusing to list server {client} at a private address");
+        if let Err(e) = TrackerProtocol::TrackerWontListPrivateServer
+            .send(socket)
+            .await
+        {
+            error!("Error informing server {client} we won't list it: {e}");
         }
-        advertise
     }
 
     /// Signal every subscriber that the server listing changed.
@@ -626,6 +673,7 @@ mod tests {
         let config = TrackerConfigSerde {
             ip: "127.0.0.1".parse().unwrap(),
             port: 8888,
+            public: false,
             keys: None,
             blocked: Vec::new(),
         };

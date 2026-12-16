@@ -47,6 +47,7 @@ async fn integration() {
     let tracker = Arc::new(conclave_tracker::State::new(
         LOCALHOST,
         backend(TRACKER_PORT),
+        false,
         keys,
         Vec::new(),
     ));
@@ -2422,6 +2423,7 @@ async fn a_server_readvertises_after_the_tracker_restarts() {
     let first_tracker = Arc::new(conclave_tracker::State::new(
         LOCALHOST,
         TRACKER_PORT,
+        false,
         keys.clone(),
         Vec::new(),
     ));
@@ -2461,6 +2463,7 @@ async fn a_server_readvertises_after_the_tracker_restarts() {
     let second_tracker = Arc::new(conclave_tracker::State::new(
         LOCALHOST,
         TRACKER_PORT,
+        false,
         keys,
         Vec::new(),
     ));
@@ -2492,6 +2495,7 @@ async fn a_tracker_whose_key_changed_is_not_used() {
     let first_tracker = Arc::new(conclave_tracker::State::new(
         LOCALHOST,
         TRACKER_PORT,
+        false,
         conclave_tracker::Keys::default(),
         Vec::new(),
     ));
@@ -2540,6 +2544,7 @@ async fn a_tracker_whose_key_changed_is_not_used() {
     let impostor = Arc::new(conclave_tracker::State::new(
         LOCALHOST,
         TRACKER_PORT,
+        false,
         conclave_tracker::Keys::default(),
         Vec::new(),
     ));
@@ -2594,6 +2599,7 @@ async fn an_admin_confirms_the_tracker_key_the_server_fetched() {
     let tracker = Arc::new(conclave_tracker::State::new(
         LOCALHOST,
         TRACKER_PORT,
+        false,
         keys,
         Vec::new(),
     ));

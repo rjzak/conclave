@@ -6,7 +6,7 @@ use crate::crypto::pqc::{
 };
 
 use std::hash::{Hash, Hasher};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use anyhow::{anyhow, bail};
 use base64::Engine;
@@ -329,6 +329,146 @@ impl Advertise {
     }
 }
 
+/// What a server sends a tracker to advertise itself. Unlike [`Advertise`],
+/// which the tracker builds from it for clients, the address is split into its
+/// parts so the tracker can check them, such as a public tracker refusing a
+/// server at a private address.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct ServerAdvertisement {
+    /// Name of the server
+    pub name: String,
+
+    /// Description of the server
+    pub description: String,
+
+    /// Version of Conclave running the server
+    pub version: Version,
+
+    /// Whether the server allows guest users
+    pub anonymous: bool,
+
+    /// Number of users currently connected to the server
+    pub users_connected: u16,
+
+    /// Maximum number of users allowed on the server
+    pub max_users: u16,
+
+    /// When the server started so the client may calculate uptime.
+    #[serde(with = "jiff::fmt::serde::timestamp::second::required")]
+    pub started: Timestamp,
+
+    /// IP address the server listens on. Unspecified (`0.0.0.0` or `::`) when
+    /// it listens on every interface.
+    pub ip: IpAddr,
+
+    /// Port the server listens on, the unencrypted one, so the client can get
+    /// the server's public key and has a chance to verify it.
+    pub port: u16,
+
+    /// Domain name clients should use instead of the IP address, if any.
+    pub domain: Option<String>,
+
+    /// Server's public key
+    pub key: crate::server::ServerKey,
+}
+
+impl ServerAdvertisement {
+    /// The address clients reach the server at: the listening IP, or the
+    /// address the server connected to the tracker from when it listens on
+    /// every interface.
+    #[inline]
+    #[must_use]
+    pub fn effective_ip(&self, peer: IpAddr) -> IpAddr {
+        if self.ip.is_unspecified() {
+            peer
+        } else {
+            self.ip
+        }
+    }
+
+    /// Whether only clients on the server's own network could reach it. With
+    /// a domain, clients use the domain, so only names that are local by
+    /// definition count; without one, the IP address must be globally
+    /// routable.
+    #[must_use]
+    pub fn is_private(&self, peer: IpAddr) -> bool {
+        match &self.domain {
+            Some(domain) => {
+                let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+                domain == "localhost"
+                    || [".localhost", ".local", ".lan", ".home.arpa", ".internal"]
+                        .iter()
+                        .any(|suffix| domain.ends_with(suffix))
+                    || domain
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .parse::<IpAddr>()
+                        .is_ok_and(|ip| !is_global(ip))
+            }
+            None => !is_global(self.effective_ip(peer)),
+        }
+    }
+
+    /// The listing clients receive, with the address joined into a URL.
+    #[must_use]
+    pub fn to_advertise(&self, peer: IpAddr) -> Advertise {
+        let url = match &self.domain {
+            Some(domain) => format!("{}{domain}:{}", crate::URL_PROTOCOL, self.port),
+            None => format!(
+                "{}{}",
+                crate::URL_PROTOCOL,
+                SocketAddr::new(self.effective_ip(peer), self.port)
+            ),
+        };
+        Advertise {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            version: self.version.clone(),
+            anonymous: self.anonymous,
+            users_connected: self.users_connected,
+            max_users: self.max_users,
+            started: self.started,
+            url,
+            key: self.key.clone(),
+        }
+    }
+}
+
+/// Whether an address is reachable from the internet at large. A stand-in for
+/// the unstable [`IpAddr::is_global`].
+#[must_use]
+pub fn is_global(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_documentation()
+                || ip.is_multicast()
+                || a == 0 // "this network"
+                || (a == 100 && (64..128).contains(&b)) // shared (carrier-grade NAT)
+                || (a == 192 && b == 0 && ip.octets()[2] == 0) // IETF protocol assignments
+                || (a == 198 && (b == 18 || b == 19)) // benchmarking
+                || a >= 240) // reserved
+        }
+        IpAddr::V6(ip) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return is_global(IpAddr::V4(v4));
+            }
+            let first = ip.segments()[0];
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+                || (first == 0x2001 && ip.segments()[1] == 0x0db8)) // documentation
+        }
+    }
+}
+
 impl Hash for Advertise {
     fn hash<H: Hasher>(&self, state: &mut H) {
         // Only some fields should be considered for hashing, so that small changes do trigger
@@ -425,13 +565,16 @@ pub enum TrackerProtocol {
     KeyRequest,
 
     /// When the server wishes to advertise itself
-    AdvertiseServer(Advertise),
+    AdvertiseServer(ServerAdvertisement),
 
     /// List of servers response
     ServersList(SignedServerList),
 
     /// Tracker's public key
     TrackerKey(IdentityKey),
+
+    /// Tracker's response when it won't list a private server when it's for public clients
+    TrackerWontListPrivateServer,
 }
 
 impl TrackerProtocol {
@@ -529,5 +672,87 @@ mod tests {
 
         assert!(TrackerWithKey::try_from(("t".into(), 1, "not base64!".into())).is_err());
         assert!(TrackerWithKey::try_from(("t".into(), 1, "AAAA".into())).is_err());
+    }
+
+    fn advertisement(ip: &str, domain: Option<&str>) -> super::ServerAdvertisement {
+        let (_, key) = crate::net::tcp::random_keypair();
+        super::ServerAdvertisement {
+            name: "Server".into(),
+            description: String::new(),
+            version: Version::new(0, 0, 1),
+            anonymous: false,
+            users_connected: 0,
+            max_users: 10,
+            started: jiff::Timestamp::now(),
+            ip: ip.parse().unwrap(),
+            port: 9000,
+            domain: domain.map(Into::into),
+            key: (&key).into(),
+        }
+    }
+
+    #[test]
+    fn private_addresses_are_not_global() {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.0.10",
+            "192.168.200.1",
+            "169.254.1.1",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "::",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:192.168.1.1",
+        ] {
+            assert!(!super::is_global(ip.parse().unwrap()), "{ip} is global");
+        }
+        for ip in ["8.8.8.8", "172.32.0.1", "100.128.0.1", "2606:4700::1111"] {
+            assert!(super::is_global(ip.parse().unwrap()), "{ip} isn't global");
+        }
+    }
+
+    #[test]
+    fn a_server_is_private_by_its_domain_or_else_its_address() {
+        let public_peer = "203.0.113.9".parse().unwrap();
+        let private_peer = "192.168.1.5".parse().unwrap();
+
+        assert!(advertisement("192.168.1.5", None).is_private(public_peer));
+        assert!(!advertisement("8.8.8.8", None).is_private(private_peer));
+        // Listening on every interface: the address it connected from decides.
+        assert!(advertisement("0.0.0.0", None).is_private(private_peer));
+        assert!(!advertisement("0.0.0.0", None).is_private("8.8.4.4".parse().unwrap()));
+        assert!(advertisement("::", None).is_private("fd00::5".parse().unwrap()));
+        assert!(!advertisement("::", None).is_private("2606:4700::1111".parse().unwrap()));
+        // Clients use the domain, wherever the server listens.
+        assert!(!advertisement("10.0.0.2", Some("chat.example.com")).is_private(private_peer));
+        assert!(advertisement("8.8.8.8", Some("localhost")).is_private(public_peer));
+        assert!(advertisement("8.8.8.8", Some("server.local")).is_private(public_peer));
+        assert!(advertisement("8.8.8.8", Some("10.0.0.2")).is_private(public_peer));
+    }
+
+    #[test]
+    fn the_listing_joins_the_address_into_a_url() {
+        let peer = "8.8.4.4".parse().unwrap();
+        let url = |ip, domain| advertisement(ip, domain).to_advertise(peer).url;
+        assert_eq!(url("8.8.8.8", None), "conclave://8.8.8.8:9000");
+        assert_eq!(url("0.0.0.0", None), "conclave://8.8.4.4:9000");
+        let v6_peer = "2606:4700::1111".parse().unwrap();
+        assert_eq!(
+            advertisement("::", None).to_advertise(v6_peer).url,
+            "conclave://[2606:4700::1111]:9000"
+        );
+        assert_eq!(
+            url("2606:4700::1111", None),
+            "conclave://[2606:4700::1111]:9000"
+        );
+        assert_eq!(
+            url("10.0.0.2", Some("chat.example.com")),
+            "conclave://chat.example.com:9000"
+        );
     }
 }

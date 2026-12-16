@@ -42,7 +42,13 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         .unwrap();
 
     let blocked_count = config.blocked.len();
-    let tracker = conclave_tracker::State::new(config.ip, config.port, config.keys, config.blocked);
+    let tracker = conclave_tracker::State::new(
+        config.ip,
+        config.port,
+        config.public,
+        config.keys,
+        config.blocked,
+    );
     if !args.gen_config {
         if blocked_count > 0 {
             println!(
@@ -76,7 +82,13 @@ fn main() -> eframe::Result {
     }
 
     let blocked_count = config.blocked.len();
-    let tracker = conclave_tracker::State::new(config.ip, config.port, config.keys, config.blocked);
+    let tracker = conclave_tracker::State::new(
+        config.ip,
+        config.port,
+        config.public,
+        config.keys,
+        config.blocked,
+    );
     if blocked_count > 0 {
         println!(
             "Listening on {}:{}, blocking {blocked_count}.",

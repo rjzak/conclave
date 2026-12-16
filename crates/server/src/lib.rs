@@ -49,7 +49,9 @@ use conclave_common::server::{
     UserDetails, unencrypted,
 };
 use conclave_common::tracker::TrackerProtocol::AdvertiseServer;
-use conclave_common::tracker::{Advertise, Tracker, TrackerKeyChanged, TrackerWithKey};
+use conclave_common::tracker::{
+    ServerAdvertisement, Tracker, TrackerKeyChanged, TrackerProtocol, TrackerWithKey,
+};
 use conclave_common::voice::{VoiceEvent, VoicePacket};
 use conclave_common::{SERVER_DEFAULT_PORT, URL_PROTOCOL};
 
@@ -74,7 +76,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, RwLock};
-use tracing::{error, info, trace, warn};
+use tracing::{debug, error, info, trace, warn};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -307,6 +309,9 @@ pub struct State {
 
     /// Advertised URL
     url: String,
+
+    /// Domain name advertised in place of the IP address, if any
+    domain: Option<String>,
 
     /// Listening IP
     ip: IpAddr,
@@ -556,7 +561,7 @@ impl State {
             }
         }
 
-        let url = if let Some(advertised_domain) = advertised_domain {
+        let url = if let Some(advertised_domain) = &advertised_domain {
             format!("{URL_PROTOCOL}{advertised_domain}:{port}")
         } else {
             format!("{URL_PROTOCOL}{ip}:{port}")
@@ -577,6 +582,7 @@ impl State {
                 name: Arc::new(std::sync::RwLock::new(name)),
                 description: Arc::new(std::sync::RwLock::new(description)),
                 url,
+                domain: advertised_domain,
                 ip,
                 port,
                 started: Timestamp::now(),
@@ -667,6 +673,7 @@ impl State {
             private_key,
             public_key,
             url,
+            domain,
             trackers,
             allow_anonymous,
             chat_enabled,
@@ -751,7 +758,7 @@ impl State {
                 );
             }
 
-            let url = if let Some(advertised_domain) = advertised_domain {
+            let url = if let Some(advertised_domain) = &advertised_domain {
                 format!("{URL_PROTOCOL}{advertised_domain}:{port}")
             } else {
                 format!("{URL_PROTOCOL}{ip}:{port}")
@@ -763,6 +770,7 @@ impl State {
                 private_key,
                 public_key,
                 url,
+                advertised_domain,
                 trackers,
                 allow_anonymous,
                 chat_enabled,
@@ -787,6 +795,7 @@ impl State {
             name: Arc::new(std::sync::RwLock::new(name)),
             description: Arc::new(std::sync::RwLock::new(description)),
             url,
+            domain,
             ip,
             port,
             started: Timestamp::now(),
@@ -1840,8 +1849,38 @@ impl State {
         self.persist_trackers().await
     }
 
+    /// Stop advertising to a tracker and mark it disabled in the database,
+    /// keeping its row (and saved key) rather than deleting it. Disabled
+    /// trackers aren't loaded at startup; adding the tracker again re-enables it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on a database failure.
+    async fn disable_tracker(&self, tracker: &TrackerWithKey) -> Result<()> {
+        {
+            let mut trackers = self.trackers.write().await;
+            trackers.retain(|t| t != tracker);
+            self.tracker_key_changed
+                .write()
+                .await
+                .retain(|t| t != tracker);
+        }
+        let host = tracker.host.clone();
+        let port = tracker.port;
+        self.sqlite
+            .conn(move |conn| {
+                conn.execute(
+                    "UPDATE TRACKER SET enabled = false WHERE host = ?1 AND port = ?2",
+                    params![host, port],
+                )
+            })
+            .await?;
+        Ok(())
+    }
+
     /// Persist the current in-memory tracker list to the database, replacing any
-    /// previously stored trackers so removals are reflected.
+    /// previously stored enabled trackers so removals are reflected. Disabled
+    /// trackers are left alone.
     async fn persist_trackers(&self) -> Result<()> {
         // Snapshot the trackers first: the `conn` closure is synchronous and
         // can't await the `RwLock`.
@@ -1855,7 +1894,7 @@ impl State {
 
         self.sqlite
             .conn(move |conn| {
-                conn.execute("DELETE FROM TRACKER", [])?;
+                conn.execute("DELETE FROM TRACKER WHERE enabled = true", [])?;
                 for (host, port, key) in &rows {
                     conn.execute(
                         "INSERT OR REPLACE INTO TRACKER (host, port, key) VALUES (?1, ?2, ?3)",
@@ -1949,8 +1988,8 @@ impl State {
     }
 
     /// The server's current advertisement for trackers.
-    async fn advertisement(&self) -> Advertise {
-        Advertise {
+    async fn advertisement(&self) -> ServerAdvertisement {
+        ServerAdvertisement {
             name: self.server_name(),
             description: self.server_description(),
             version: VERSION.clone(),
@@ -1958,7 +1997,9 @@ impl State {
             users_connected: u16::try_from(self.connections.read().await.len()).unwrap_or_default(),
             max_users: self.max_connections.load(Ordering::Relaxed),
             started: self.started,
-            url: self.url.clone(),
+            ip: self.ip,
+            port: self.port,
+            domain: self.domain.clone(),
             key: self.public_key.clone(),
         }
     }
@@ -2015,13 +2056,14 @@ impl State {
     /// Dropping the connection (on shutdown or when the tracker is removed) tells
     /// the tracker we are gone. Reconnects with a short delay after any failure.
     ///
-    /// The tracker never writes on this connection, so the read side only
-    /// watches for it going away: end-of-file means it closed (it stopped or
-    /// restarted). A tracker host that vanished without closing is caught by
-    /// TCP keepalive, which makes the read fail.
+    /// The tracker normally never writes on this connection, so the read side
+    /// mostly watches for it going away: end-of-file means it closed (it stopped
+    /// or restarted). A tracker host that vanished without closing is caught by
+    /// TCP keepalive, which makes the read fail. The one message it may send is
+    /// [`TrackerProtocol::TrackerWontListPrivateServer`], from a public tracker
+    /// refusing our private address: we then disable the tracker and stop.
+    #[allow(clippy::too_many_lines)]
     async fn advertise_to_tracker(&self, tracker: &TrackerWithKey) {
-        use tokio::io::AsyncReadExt;
-
         /// Delay before reconnecting after a connection failure.
         const RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
         /// How often to re-check that this tracker is still configured.
@@ -2086,9 +2128,22 @@ impl State {
                 }
             }
 
+            // Read the tracker's messages, skipping any we don't act on. Kept
+            // as one future across the `select!` below, since a partially read
+            // message would be lost if it were cancelled and restarted.
+            let reader = async {
+                loop {
+                    match TrackerProtocol::receive(&mut read).await {
+                        Ok(TrackerProtocol::TrackerWontListPrivateServer) => return Ok(()),
+                        Ok(other) => debug!("Ignoring message from tracker {name}: {other:?}"),
+                        Err(e) => return Err(e),
+                    }
+                }
+            };
+            tokio::pin!(reader);
+
             // Hold the connection open, re-advertising on every change, until we
             // stop serving, the tracker is removed, or the connection breaks.
-            let mut ignored = [0u8; 64];
             loop {
                 tokio::select! {
                     changed = updates.changed() => {
@@ -2104,11 +2159,23 @@ impl State {
                             break;
                         }
                     }
-                    received = read.read(&mut ignored) => {
+                    received = &mut reader => {
                         match received {
-                            // The tracker sends nothing; ignore it if that changes.
-                            Ok(n) if n > 0 => {}
-                            Ok(_) => {
+                            Ok(()) => {
+                                error!(
+                                    "Tracker {name} is public and won't list a server at a private address ({}); disabling it",
+                                    self.url
+                                );
+                                if let Err(e) = self.disable_tracker(tracker).await {
+                                    error!("Failed to disable tracker {name}: {e}");
+                                }
+                                return;
+                            }
+                            Err(e)
+                                if e.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                                    e.kind() == std::io::ErrorKind::UnexpectedEof
+                                }) =>
+                            {
                                 warn!("Tracker {name} closed the connection; reconnecting");
                                 break;
                             }
@@ -6610,7 +6677,7 @@ mod tests {
     use crate::{advertised_on, bind_tcp, bind_udp};
     use conclave_common::net::tcp::random_keypair;
     use conclave_common::tracker::TrackerProtocol::AdvertiseServer;
-    use conclave_common::tracker::{Advertise, TrackerProtocol};
+    use conclave_common::tracker::{ServerAdvertisement, TrackerProtocol};
 
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::time::Duration;
@@ -6627,8 +6694,13 @@ mod tests {
         let version = env!("CARGO_PKG_VERSION").parse().unwrap();
         let keys = conclave_tracker::Keys::default();
         let tracker_key = keys.public_key().clone();
-        let state =
-            conclave_tracker::State::new(IpAddr::V4(Ipv4Addr::LOCALHOST), PORT, keys, Vec::new());
+        let state = conclave_tracker::State::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            PORT,
+            false,
+            keys,
+            Vec::new(),
+        );
         let (_server_signing, server_verifying) = random_keypair();
 
         let state_clone = state.clone();
@@ -6666,7 +6738,7 @@ mod tests {
         let mut advertiser = TcpStream::connect(format!("127.0.0.1:{PORT}"))
             .await
             .unwrap();
-        AdvertiseServer(Advertise {
+        AdvertiseServer(ServerAdvertisement {
             name: "Testing".to_string(),
             description: "Testing".to_string(),
             version,
@@ -6674,7 +6746,9 @@ mod tests {
             users_connected: 0,
             max_users: u16::MAX,
             started: Timestamp::now(),
-            url: String::new(),
+            ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 1,
+            domain: None,
             key: (&server_verifying).into(),
         })
         .send(&mut advertiser)
@@ -6789,6 +6863,77 @@ mod tests {
             as_admin(&first).await.is_err(),
             "the old password still authenticates"
         );
+    }
+
+    /// A public tracker refuses a server at a private address: the server
+    /// disables the tracker, keeping it in the database, and stops advertising.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_public_tracker_refusing_a_private_server_is_disabled() {
+        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let free_port = || {
+            std::net::TcpListener::bind((localhost, 0))
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        let (server_port, tracker_port) = (free_port(), free_port());
+
+        let tracker = conclave_tracker::State::new(
+            localhost,
+            tracker_port,
+            true,
+            conclave_tracker::Keys::default(),
+            Vec::new(),
+        );
+        let tracker_clone = tracker.clone();
+        let tracker_process = tokio::spawn(async move { tracker_clone.serve().await.unwrap() });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let tempdir = tempdir::TempDir::new("conclave_testing").unwrap();
+        let server_db = tempdir.path().join("server.db");
+        let (state, _) = crate::State::new(
+            "Private Server".into(),
+            "Description".into(),
+            localhost,
+            None,
+            server_port,
+            false,
+            server_db.clone(),
+        )
+        .unwrap();
+        state.add_tracker(localhost, tracker_port).await.unwrap();
+        let state_clone = state.clone();
+        let server_process = tokio::spawn(async move { state_clone.serve().await.unwrap() });
+
+        let mut disabled = false;
+        for _ in 0..100 {
+            if state.list_trackers().await.is_empty() {
+                disabled = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(disabled, "the refusing tracker was never disabled");
+        assert!(tracker.servers().servers.is_empty());
+
+        let rows: Vec<(u16, bool)> = state
+            .sqlite
+            .conn(|conn| {
+                conn.prepare("SELECT port, enabled FROM TRACKER")?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect()
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows, vec![(tracker_port, false)]);
+
+        server_process.abort();
+        tracker_process.abort();
+
+        // Not loaded again on restart.
+        let reloaded = crate::State::load(localhost, server_port, false, &server_db).unwrap();
+        assert!(reloaded.list_trackers().await.is_empty());
     }
 
     /// The blocked list applies to a server started from an existing database, not only a new one.
