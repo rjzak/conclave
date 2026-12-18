@@ -645,7 +645,7 @@ mod tests {
     /// existing file rather than replacing the tracker's identity.
     #[test]
     fn keys_round_trip() {
-        let dir = tempdir::TempDir::new("conclave_tracker_keys").unwrap();
+        let dir = tempfile::TempDir::with_prefix("conclave_tracker_keys").unwrap();
 
         for name in ["config.toml", "config.json"] {
             let path = dir.path().join(name);
@@ -672,7 +672,7 @@ mod tests {
 
     #[test]
     fn new_config_saved() {
-        let dir = tempdir::TempDir::new("conclave_tracker_keys_config").unwrap();
+        let dir = tempfile::TempDir::with_prefix("conclave_tracker_keys_config").unwrap();
         let path = dir.path().join("config.toml");
 
         // No keys here.

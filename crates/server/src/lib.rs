@@ -7038,7 +7038,7 @@ mod tests {
     /// Test admin password changing
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn regenerated_admin_password_replaces_the_old_one() {
-        let tempdir = tempdir::TempDir::new("conclave_testing").unwrap();
+        let tempdir = tempfile::TempDir::with_prefix("conclave_testing").unwrap();
         let server_db = tempdir
             .path()
             .join(format!("testing_server_{}.db", uuid::Uuid::new_v4()));
@@ -7094,7 +7094,7 @@ mod tests {
         let tracker_process = tokio::spawn(async move { tracker_clone.serve().await.unwrap() });
         tokio::time::sleep(Duration::from_millis(300)).await;
 
-        let tempdir = tempdir::TempDir::new("conclave_testing").unwrap();
+        let tempdir = tempfile::TempDir::with_prefix("conclave_testing").unwrap();
         let server_db = tempdir.path().join("server.db");
         let (state, _) = crate::State::new(
             "Private Server".into(),
@@ -7186,7 +7186,7 @@ mod tests {
         };
         let (allowed_port, blocked_port) = (free_port(), free_port());
 
-        let tempdir = tempdir::TempDir::new("conclave_testing").unwrap();
+        let tempdir = tempfile::TempDir::with_prefix("conclave_testing").unwrap();
         let server_db = tempdir
             .path()
             .join(format!("testing_server_{}.db", uuid::Uuid::new_v4()));
@@ -7244,7 +7244,7 @@ mod tests {
     fn mdns_advertisement() {
         conclave_common::init_tracing();
 
-        let tempdir = tempdir::TempDir::new("conclave_testing").unwrap();
+        let tempdir = tempfile::TempDir::with_prefix("conclave_testing").unwrap();
         let server_db = tempdir
             .path()
             .join(format!("testing_server_{}.db", uuid::Uuid::new_v4()));
@@ -7280,7 +7280,7 @@ mod tests {
     /// The advertisement only carries addresses the server listens on.
     #[test]
     fn mdns_advertises_what_the_server_is_bound_to() {
-        let tempdir = tempdir::TempDir::new("conclave_testing").unwrap();
+        let tempdir = tempfile::TempDir::with_prefix("conclave_testing").unwrap();
         let advertisement = |ip: IpAddr| {
             let server_db = tempdir
                 .path()
@@ -7355,7 +7355,7 @@ mod tests {
     /// The server keeps its ML-DSA key across restarts.
     #[test]
     fn server_key_survives_restart() {
-        let tempdir = tempdir::TempDir::new("conclave_testing").unwrap();
+        let tempdir = tempfile::TempDir::with_prefix("conclave_testing").unwrap();
         let server_db = tempdir
             .path()
             .join(format!("testing_server_{}.db", uuid::Uuid::new_v4()));

@@ -11,7 +11,7 @@ use crate::wire::{Service, backend, wire_stats};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
-use tempdir::TempDir;
+use tempfile::TempDir;
 use uuid::Uuid;
 
 const TRACKER_PORT: u16 = 8080;
@@ -31,7 +31,7 @@ async fn integration() {
     .await;
     conclave_common::init_tracing();
 
-    let tempdir = TempDir::new("conclave_testing").unwrap();
+    let tempdir = TempDir::with_prefix("conclave_testing").unwrap();
     let server_db = tempdir
         .path()
         .join(format!("testing_server_{}.db", Uuid::new_v4()));
@@ -248,7 +248,7 @@ async fn direct_file_transfer() {
 
     let _wire = wire_stats("direct_file_transfer", &[(Service::Server, PORT)]).await;
 
-    let tempdir = TempDir::new("conclave_dm_files").unwrap();
+    let tempdir = TempDir::with_prefix("conclave_dm_files").unwrap();
     let server_db = tempdir.path().join(format!("dm_{}.db", Uuid::new_v4()));
 
     let (server, _password) = conclave_server::State::new(
@@ -414,7 +414,7 @@ async fn identity_key_required_to_join() {
 
     let _wire = wire_stats("identity_key_required_to_join", &[(Service::Server, PORT)]).await;
 
-    let tempdir = TempDir::new("conclave_keyless").unwrap();
+    let tempdir = TempDir::with_prefix("conclave_keyless").unwrap();
     let server_db = tempdir
         .path()
         .join(format!("keyless_{}.db", Uuid::new_v4()));
@@ -534,7 +534,7 @@ async fn direct_messages_are_always_encrypted() {
     )
     .await;
 
-    let tempdir = TempDir::new("conclave_dm_text").unwrap();
+    let tempdir = TempDir::with_prefix("conclave_dm_text").unwrap();
     let server_db = tempdir.path().join(format!("dm_{}.db", Uuid::new_v4()));
 
     let (server, _password) = conclave_server::State::new(
@@ -653,7 +653,7 @@ async fn rooms_and_topics_name_the_groups_that_gate_them() {
     )
     .await;
 
-    let tempdir = TempDir::new("conclave_gating").unwrap();
+    let tempdir = TempDir::with_prefix("conclave_gating").unwrap();
     let server_db = tempdir.path().join(format!("gating_{}.db", Uuid::new_v4()));
 
     let (server, password) = conclave_server::State::new(
@@ -779,7 +779,7 @@ async fn a_poll_tallies_votes_without_recording_voters() {
     )
     .await;
 
-    let tempdir = TempDir::new("conclave_poll").unwrap();
+    let tempdir = TempDir::with_prefix("conclave_poll").unwrap();
     let server_db = tempdir.path().join(format!("poll_{}.db", Uuid::new_v4()));
 
     let (server, password) = conclave_server::State::new(
@@ -993,7 +993,7 @@ async fn reactions_tally_emoji_and_name_who_left_them() {
     )
     .await;
 
-    let tempdir = TempDir::new("conclave_reactions").unwrap();
+    let tempdir = TempDir::with_prefix("conclave_reactions").unwrap();
     let server_db = tempdir
         .path()
         .join(format!("reactions_{}.db", Uuid::new_v4()));
@@ -1274,7 +1274,7 @@ async fn a_shared_display_name_does_not_share_reactions() {
     )
     .await;
 
-    let tempdir = TempDir::new("conclave_samename").unwrap();
+    let tempdir = TempDir::with_prefix("conclave_samename").unwrap();
     let server_db = tempdir
         .path()
         .join(format!("samename_{}.db", Uuid::new_v4()));
@@ -1468,7 +1468,7 @@ async fn a_poll_counts_the_person_not_the_client() {
     )
     .await;
 
-    let tempdir = TempDir::new("conclave_revote").unwrap();
+    let tempdir = TempDir::with_prefix("conclave_revote").unwrap();
     let server_db = tempdir.path().join(format!("revote_{}.db", Uuid::new_v4()));
 
     let (server, password) = conclave_server::State::new(
@@ -1707,7 +1707,7 @@ async fn direct_message_reactions_stay_inside_the_encryption() {
     )
     .await;
 
-    let tempdir = TempDir::new("conclave_dm_react").unwrap();
+    let tempdir = TempDir::with_prefix("conclave_dm_react").unwrap();
     let server_db = tempdir
         .path()
         .join(format!("dm_react_{}.db", Uuid::new_v4()));
@@ -1877,7 +1877,7 @@ async fn an_admin_broadcast_reaches_everyone() {
     )
     .await;
 
-    let tempdir = TempDir::new("conclave_broadcast").unwrap();
+    let tempdir = TempDir::with_prefix("conclave_broadcast").unwrap();
     let server_db = tempdir
         .path()
         .join(format!("broadcast_{}.db", Uuid::new_v4()));
@@ -2004,7 +2004,7 @@ async fn a_console_broadcast_over_ipc_reaches_everyone() {
     )
     .await;
 
-    let tempdir = TempDir::new("conclave_ipc").unwrap();
+    let tempdir = TempDir::with_prefix("conclave_ipc").unwrap();
     // Keep the socket path short: Unix sockets allow only ~104 bytes.
     let server_db = tempdir.path().join("ipc.db");
 
@@ -2127,7 +2127,7 @@ async fn group_direct_messages_reach_only_the_group() {
     )
     .await;
 
-    let tempdir = TempDir::new("conclave_group_dm").unwrap();
+    let tempdir = TempDir::with_prefix("conclave_group_dm").unwrap();
     let server_db = tempdir.path().join(format!("group_{}.db", Uuid::new_v4()));
     let (server, _password) = conclave_server::State::new(
         "Group Server".into(),
@@ -2431,7 +2431,7 @@ async fn a_server_readvertises_after_the_tracker_restarts() {
     first_runtime.spawn(async move { first_clone.serve().await.unwrap() });
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
-    let tempdir = TempDir::new("conclave_tracker_restart").unwrap();
+    let tempdir = TempDir::with_prefix("conclave_tracker_restart").unwrap();
     let (server, _password) = conclave_server::State::new(
         "Restart Server".into(),
         "Description".into(),
@@ -2503,7 +2503,7 @@ async fn a_tracker_whose_key_changed_is_not_used() {
     first_runtime.spawn(async move { first_clone.serve().await.unwrap() });
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
-    let tempdir = TempDir::new("conclave_tracker_key").unwrap();
+    let tempdir = TempDir::with_prefix("conclave_tracker_key").unwrap();
     let (server, _password) = conclave_server::State::new(
         "Key Server".into(),
         "Description".into(),
@@ -2606,7 +2606,7 @@ async fn an_admin_confirms_the_tracker_key_the_server_fetched() {
     let tracker_clone = tracker.clone();
     let tracker_process = tokio::spawn(async move { tracker_clone.serve().await.unwrap() });
 
-    let tempdir = TempDir::new("conclave_admin_tracker").unwrap();
+    let tempdir = TempDir::with_prefix("conclave_admin_tracker").unwrap();
     let (server, password) = conclave_server::State::new(
         "Admin Tracker Server".into(),
         "Description".into(),
@@ -2683,7 +2683,7 @@ async fn voice_reaches_the_rest_of_the_room() {
 
     const PORT: u16 = 8109;
 
-    let tempdir = TempDir::new("conclave_voice").unwrap();
+    let tempdir = TempDir::with_prefix("conclave_voice").unwrap();
     let (server, _password) = conclave_server::State::new(
         "Voice Server".into(),
         "Description".into(),

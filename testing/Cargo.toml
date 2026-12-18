@@ -18,6 +18,6 @@ jiff = { workspace = true, features = ["std"] }
 postcard = { workspace = true, features = ["use-std"] }
 semver = { workspace = true, features = ["std"] }
 serde = { workspace = true, features = ["derive", "std"] }
-tempdir = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread"] }
 uuid = { workspace = true, features = ["std", "v4"] }

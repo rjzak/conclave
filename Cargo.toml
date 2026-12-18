@@ -47,7 +47,7 @@ serde_json = { version = "1.0", default-features = false }
 sha2 = { version = "0.11.3", default-features = false }
 socket2 = { version = "0.6.7", default-features = false }
 sysinfo = { version = "0.40.5", default-features = false }
-tempdir = { version = "0.3.7", default-features = false }
+tempfile = { version = "3.27.0", default-features = false }
 tokio = { version = "1.54.2", default-features = false }
 toml = { version = "1.2.3", default-features = false }
 tracing = { version = "0.1.45", default-features = false }
