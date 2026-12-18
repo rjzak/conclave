@@ -620,8 +620,14 @@ impl Display for State {
 #[cfg(feature = "gui")]
 impl eframe::App for State {
     fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
-        ui.request_repaint();
+        use eframe::egui::{Key, KeyboardShortcut, Modifiers, ViewportCommand};
+        const QUIT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Q);
 
+        if ui.input_mut(|i| i.consume_shortcut(&QUIT)) {
+            ui.send_viewport_cmd(ViewportCommand::Close);
+        }
+
+        ui.request_repaint();
         eframe::egui::CentralPanel::default().show(ui, |ui| {
             ui.label(format!("Servers: {}", self.servers.len()));
             ui.label(format!("Queries: {}", self.queries()));

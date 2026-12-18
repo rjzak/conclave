@@ -68,6 +68,10 @@ use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use async_sqlite::rusqlite::fallible_iterator::FallibleIterator;
 use async_sqlite::rusqlite::{Batch, Connection, OptionalExtension, params};
 use async_sqlite::{Client, ClientBuilder, JournalMode};
+#[cfg(feature = "gui")]
+use eframe::egui::{
+    Context, Key, KeyboardShortcut, Modifiers, ViewportBuilder, ViewportCommand, ViewportId,
+};
 use ip_network::IpNetwork;
 use jiff::{SignedDuration, Timestamp};
 use mdns_sd::{ServiceDaemon, ServiceInfo};
@@ -79,6 +83,34 @@ use tokio::sync::{Notify, RwLock};
 use tracing::{debug, error, info, trace, warn};
 use uuid::Uuid;
 use zeroize::Zeroizing;
+
+/// Stops the server from any of its windows, as closing the main window does.
+#[cfg(feature = "gui")]
+const QUIT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Q);
+
+/// Closes a secondary window. Not bound on the main window, where closing
+/// stops the server.
+#[cfg(feature = "gui")]
+const CLOSE_WINDOW: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::W);
+
+/// Handle [`QUIT`] in the viewport `ctx` belongs to. Each viewport has its own
+/// input, so every window that should quit must call this.
+#[cfg(feature = "gui")]
+fn quit_shortcut(ctx: &Context) {
+    if ctx.input_mut(|i| i.consume_shortcut(&QUIT)) {
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
+    }
+}
+
+/// Handle [`CLOSE_WINDOW`] in the viewport `ctx` belongs to. The close shows up
+/// as `close_requested()` on the next frame, so the window's own close handling
+/// runs as if its close button were clicked.
+#[cfg(feature = "gui")]
+fn close_window_shortcut(ctx: &Context) {
+    if ctx.input_mut(|i| i.consume_shortcut(&CLOSE_WINDOW)) {
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+}
 
 /// Default config file name.
 const DEFAULT_DATABASE: &str = "server.db";
@@ -440,6 +472,11 @@ pub struct State {
     #[cfg(feature = "gui")]
     log: bool,
 
+    /// Set when the log window has been closed, so the File ▸ Log window
+    /// checkbox is cleared and the window is not shown again until ticked.
+    #[cfg(feature = "gui")]
+    log_closed: Arc<AtomicBool>,
+
     /// Show the version window
     #[cfg(feature = "gui")]
     show_version: bool,
@@ -626,6 +663,8 @@ impl State {
                 max_connections: Arc::new(AtomicU16::new(u16::MAX)),
                 #[cfg(feature = "gui")]
                 log: false,
+                #[cfg(feature = "gui")]
+                log_closed: Arc::new(AtomicBool::new(false)),
                 #[cfg(feature = "gui")]
                 show_version: false,
                 #[cfg(feature = "gui")]
@@ -845,6 +884,8 @@ impl State {
             max_connections: Arc::new(AtomicU16::new(max_connections.unwrap_or(u16::MAX))),
             #[cfg(feature = "gui")]
             log: false,
+            #[cfg(feature = "gui")]
+            log_closed: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "gui")]
             show_version: false,
             #[cfg(feature = "gui")]
@@ -6250,8 +6291,10 @@ impl State {
                         self.show_version = true;
                     }
                     ui.separator();
-                    if ui.button("Quit").clicked() {
-                        ui.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+                    let quit = eframe::egui::Button::new("Quit")
+                        .shortcut_text(ui.ctx().format_shortcut(&QUIT));
+                    if ui.add(quit).clicked() {
+                        ui.send_viewport_cmd(ViewportCommand::Close);
                     }
                 });
                 ui.menu_button("Admin", |ui| {
@@ -6320,16 +6363,18 @@ impl State {
 
         let closed = self.version_closed.clone();
         ui.show_viewport_deferred(
-            eframe::egui::ViewportId::from_hash_of("conclave_server_version"),
-            eframe::egui::ViewportBuilder::default()
+            ViewportId::from_hash_of("conclave_server_version"),
+            ViewportBuilder::default()
                 .with_title("About Conclave Server")
                 .with_inner_size([300.0, 150.0])
                 .with_resizable(false),
             move |context, _class| {
+                quit_shortcut(context);
+                close_window_shortcut(context);
                 if context.input(|i| i.viewport().close_requested()) {
                     closed.store(true, Ordering::Relaxed);
-                    context.request_repaint_of(eframe::egui::ViewportId::ROOT);
-                    context.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+                    context.request_repaint_of(ViewportId::ROOT);
+                    context.send_viewport_cmd(ViewportCommand::Close);
                 }
                 eframe::egui::CentralPanel::default().show(context, |inner_ui| {
                     inner_ui.vertical_centered(|inner_ui| {
@@ -6354,16 +6399,18 @@ impl State {
         let closed = self.broadcast_closed.clone();
         let state = self.clone();
         ui.show_viewport_deferred(
-            eframe::egui::ViewportId::from_hash_of("conclave_server_broadcast"),
-            eframe::egui::ViewportBuilder::default()
+            ViewportId::from_hash_of("conclave_server_broadcast"),
+            ViewportBuilder::default()
                 .with_title("Broadcast")
                 .with_inner_size([400.0, 220.0])
                 .with_resizable(true),
             move |context, _class| {
+                quit_shortcut(context);
+                close_window_shortcut(context);
                 if context.input(|i| i.viewport().close_requested()) {
                     closed.store(true, Ordering::Relaxed);
-                    context.request_repaint_of(eframe::egui::ViewportId::ROOT);
-                    context.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+                    context.request_repaint_of(ViewportId::ROOT);
+                    context.send_viewport_cmd(ViewportCommand::Close);
                     return;
                 }
 
@@ -6425,7 +6472,7 @@ impl State {
                 if sent {
                     draft.clear();
                     closed.store(true, Ordering::Relaxed);
-                    context.request_repaint_of(eframe::egui::ViewportId::ROOT);
+                    context.request_repaint_of(ViewportId::ROOT);
                 }
                 context.data_mut(|d| d.insert_temp(draft_id, draft));
             },
@@ -6449,8 +6496,8 @@ impl State {
         let text_buff = password.clone();
         let acknowledged = self.password_acknowledged.clone();
         ui.show_viewport_deferred(
-            eframe::egui::ViewportId::from_hash_of("conclave_server_admin_password"),
-            eframe::egui::ViewportBuilder::default()
+            ViewportId::from_hash_of("conclave_server_admin_password"),
+            ViewportBuilder::default()
                 .with_title("Conclave Server Admin Password")
                 .with_resizable(false)
                 .with_close_button(false)
@@ -6477,6 +6524,7 @@ impl State {
 #[cfg(feature = "gui")]
 impl eframe::App for State {
     fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
+        quit_shortcut(ui.ctx());
         ui.request_repaint();
 
         // A closed window is reopened by the menu, not left thinking it is open.
@@ -6485,6 +6533,9 @@ impl eframe::App for State {
         }
         if self.broadcast_closed.swap(false, Ordering::Relaxed) {
             self.show_broadcast = false;
+        }
+        if self.log_closed.swap(false, Ordering::Relaxed) {
+            self.log = false;
         }
 
         self.menu_bar(ui);
@@ -6520,15 +6571,24 @@ impl eframe::App for State {
         self.broadcast_window(ui);
 
         if self.log {
+            let closed = self.log_closed.clone();
             ui.show_viewport_deferred(
-                eframe::egui::ViewportId::from_hash_of("conclave_server_log"),
-                eframe::egui::ViewportBuilder::default()
+                ViewportId::from_hash_of("conclave_server_log"),
+                ViewportBuilder::default()
                     .with_title("Conclave Server Log")
                     .with_resizable(true)
                     .with_clamp_size_to_monitor_size(true)
-                    .with_close_button(false)
+                    .with_close_button(true)
                     .with_inner_size([480.0, 320.0]),
-                |context, _class| {
+                move |context, _class| {
+                    quit_shortcut(context);
+                    close_window_shortcut(context);
+                    if context.input(|i| i.viewport().close_requested()) {
+                        closed.store(true, Ordering::Relaxed);
+                        context.request_repaint_of(ViewportId::ROOT);
+                        context.send_viewport_cmd(ViewportCommand::Close);
+                        return;
+                    }
                     eframe::egui::CentralPanel::default().show(context, |inner_ui| {
                         let log = {
                             let guard = LOG_BUFFER
