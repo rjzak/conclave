@@ -34,7 +34,6 @@ rfd = { workspace = true, features = ["xdg-portal", "wayland"] }
 semver = { workspace = true }
 serde = { workspace = true, features = ["alloc", "derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
-sha2 = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 toml = { workspace = true, features = ["default", "parse"] }
 tracing = { workspace = true, features = ["attributes", "max_level_info", "std"] }

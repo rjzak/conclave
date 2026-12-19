@@ -697,4 +697,11 @@ mod tests {
         let real_config: TrackerConfig = serde_config.into();
         assert!(!real_config.needs_saving);
     }
+
+    #[test]
+    fn test_example() {
+        const EXAMPLE: &str = include_str!("../tracker.toml");
+        let _example: TrackerConfig =
+            toml::from_str(EXAMPLE).expect("Example config file failed to parse");
+    }
 }

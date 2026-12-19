@@ -6878,7 +6878,7 @@ mod tests {
     // https://rust-lang.github.io/rust-clippy/rust-1.99.0/index.html#assert_is_empty
     #![allow(clippy::assert_is_empty)]
 
-    use crate::{advertised_on, bind_tcp, bind_udp};
+    use crate::{ServerConfig, advertised_on, bind_tcp, bind_udp};
     use conclave_common::net::tcp::random_keypair;
     use conclave_common::tracker::TrackerProtocol::AdvertiseServer;
     use conclave_common::tracker::{ServerAdvertisement, TrackerProtocol};
@@ -7378,5 +7378,12 @@ mod tests {
         assert_eq!(reloaded.public_key, first);
 
         assert!(crate::decode_server_key("abcd").is_err());
+    }
+
+    #[test]
+    fn test_example() {
+        const EXAMPLE: &str = include_str!("../server.toml");
+        let _example: ServerConfig =
+            toml::from_str(EXAMPLE).expect("Example config file failed to parse");
     }
 }

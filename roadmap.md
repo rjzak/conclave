@@ -35,11 +35,13 @@
 - [ ] Mobile client.
 - [ ] Audio/Video sharing.
   - [ ] Streaming.
-  - [ ] Audio chat.
+  - [X] Audio chat.
   - [ ] Video chat.
 - [ ] End-to-end encryption for:
   - [X] direct messages
-  - [ ] chat
+  - [X] group chat
+  - [ ] chatrooms
+  - [X] file exchange in DM
   - [ ] forums
   - [ ] everything else.
 - [ ] Plugin systems for servers, clients; possibly using WebAssembly.

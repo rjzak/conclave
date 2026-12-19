@@ -22,7 +22,7 @@ The Conclave ecosystem consists of three components:
   * via local discovery ([mDNS](https://en.wikipedia.org/wiki/Multicast_DNS)), or 
   * via a Tracker.
 * Server: a server accepts connections from a client and optionally advertises itself to one or more trackers.
-* Tracker: a tracker receives information from servers and relays it to clients.
+* Tracker: a tracker receives information from servers and relays it to clients for server discovery.
 
 The tracker and server may be graphical desktop applications (`--features=gui`) which have "gui" in the file name in
   releases or background system processes (command line). The tracker and server are also available as Debian packages.
@@ -34,6 +34,8 @@ The tracker and server may be graphical desktop applications (`--features=gui`) 
   * Clients keep a list of trackers and their signatures; the user is alerted if the signature does not match. This is designed to mimic the behaviour of SSH. Clients have public/private keys.
   * Servers have a public/private keys. Clients and servers renegotiate the key periodically. An identifying key is generated on the first run, and this is shared with the client to also mimic the behaviour of SSH.
   * PQC: Servers and clients use ML-KEM-1024 for key negotiation, trackers sign data with ML-DSA-87.
+  * Data is encrypted using XChaCha20-Poly1305, separate keys for each side of the communication (client → server, server → client). Keys are rotated after 1000 packets.
+  * The encrypted network connections are separate, so they can be reused in other projects. See: <https://github.com/rjzak/conclave/blob/main/crates/common/src/net/tcp.rs>.
 * Administration:
   * On the first run, the server generates a password for the administrator ("admin") user, which can be changed on the command line.
   * Users may be an administrator, and may use the client to manage the settings of the server.
@@ -42,6 +44,8 @@ The tracker and server may be graphical desktop applications (`--features=gui`) 
     * Adding/Removing trackers.
     * Enable/Disable chats, message boards
     * Specify role-based access controls for chats, forums, shared files.
+    * Sending a broadcast message to users.
+ * Some admin tasks may be done on the command line against a running server using a Unix socket connection.
 
 ### User Features
 
