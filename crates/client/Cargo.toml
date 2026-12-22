@@ -12,6 +12,7 @@ version.workspace = true
 
 [dependencies]
 # Internal
+conclave-beat = { workspace = true, features = ["jiff"] }
 conclave-common = { workspace = true }
 
 # External

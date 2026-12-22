@@ -1,0 +1,19 @@
+[package]
+name = "conclave-beat"
+description = "Implementation of the Swatch Beats internet time"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[features]
+default = []
+jiff = ["dep:jiff"]
+serde = ["dep:serde"]
+
+[dependencies]
+jiff = { workspace = true, optional = true }
+serde = { workspace = true, features = ["derive"], optional = true }

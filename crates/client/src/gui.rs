@@ -120,6 +120,17 @@ fn local_time(ts: Timestamp) -> ZonedDateTime {
     ts.to_zoned_datetime(TimeZone::system())
 }
 
+/// A timestamp's Swatch Internet Time, shown beside the local clock time so
+/// people in different time zones share one reference. Hovering explains it.
+fn beat_label(ui: &mut egui::Ui, ts: Timestamp) -> egui::Response {
+    ui.label(
+        egui::RichText::new(conclave_beat::Beat::from(ts).to_string())
+            .weak()
+            .monospace(),
+    )
+    .on_hover_text("Swatch Internet Time")
+}
+
 fn format_uptime(d: SignedDuration) -> String {
     let secs = d.as_secs().max(0);
     let hours = secs / 3600;
@@ -4564,6 +4575,7 @@ impl ConclaveGUI {
                                                         .weak()
                                                         .monospace(),
                                                     );
+                                                    beat_label(ui, time.timestamp());
                                                     ui.label(
                                                         egui::RichText::new(format!(
                                                             "{display_name}:"
@@ -4777,6 +4789,7 @@ impl ConclaveGUI {
                                                 .weak()
                                                 .monospace(),
                                             );
+                                            beat_label(ui, msg.time.timestamp());
                                             let who = if msg.from_me {
                                                 "You"
                                             } else {
@@ -5061,6 +5074,7 @@ impl ConclaveGUI {
                                                 .weak()
                                                 .monospace(),
                                             );
+                                            beat_label(ui, line.time.timestamp());
                                             let mine = line.author.is_some() && line.author == me;
                                             let who = if mine {
                                                 "You".to_string()

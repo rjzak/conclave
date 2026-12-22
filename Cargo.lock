@@ -852,6 +852,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
+name = "conclave-beat"
+version = "0.0.3"
+dependencies = [
+ "jiff",
+ "serde",
+]
+
+[[package]]
 name = "conclave-client"
 version = "0.0.3"
 dependencies = [
@@ -859,6 +867,7 @@ dependencies = [
  "arboard",
  "base64",
  "clap",
+ "conclave-beat",
  "conclave-common",
  "cpal",
  "dashmap",

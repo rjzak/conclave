@@ -1335,8 +1335,14 @@ impl ConclaveConnection {
                 display_name,
                 topic,
             } => {
-                // Stamp the local time so the log shows when the topic changed.
-                let time = ZonedDateTime::now().strftime("%H:%M:%S");
+                // Stamp the local time and Swatch Internet Time so the log
+                // shows when the topic changed.
+                let now = ZonedDateTime::now();
+                let time = format!(
+                    "{} {}",
+                    now.strftime("%H:%M:%S"),
+                    conclave_beat::Beat::from(&now)
+                );
                 let entry = rooms.entry(room).or_default();
                 let line = if topic.trim().is_empty() {
                     entry.topic = None;
