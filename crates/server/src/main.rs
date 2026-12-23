@@ -257,22 +257,22 @@ async fn main() -> Result<std::process::ExitCode> {
     #[cfg(unix)]
     start_ipc(&state);
 
-    let result = tokio::select! {
-        result = state.serve() => result,
+    tokio::select! {
+        result = state.serve() => result.expect("Failed to start server"),
         () = shutdown_signal() => {
             tracing::info!("Shutting down");
-            Ok(())
         }
     };
 
     #[cfg(unix)]
     state.stop_ipc().await;
-    result?;
     Ok(std::process::ExitCode::SUCCESS)
 }
 
 #[cfg(feature = "gui")]
-fn main() -> eframe::Result {
+fn main() -> Result<std::process::ExitCode> {
+    use std::sync::{Arc, Mutex};
+
     conclave_server::init_gui_tracing();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -292,13 +292,6 @@ fn main() -> eframe::Result {
 
     // Let the GUI thread `tokio::spawn` work (such as sending a broadcast) onto the runtime.
     let _runtime = rt.enter();
-
-    let state_copy = state.clone();
-    rt.spawn(async move {
-        if let Err(e) = state_copy.serve().await {
-            eprintln!("Server error: {e}");
-        }
-    });
 
     #[cfg(unix)]
     start_ipc(&state);
@@ -324,7 +317,13 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
-    let app = state.clone();
+    let serve_error: Arc<Mutex<Option<anyhow::Error>>> = Arc::default();
+    let app = ServerApp {
+        state: state.clone(),
+        error: serve_error.clone(),
+    };
+    let serving = state.clone();
+    let serve_error_task = serve_error.clone();
     let result = eframe::run_native(
         "Conclave Server",
         options,
@@ -338,13 +337,67 @@ fn main() -> eframe::Result {
                 ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
                 ctx.request_repaint();
             });
+
+            // Serve from here or if the server can't run redraw to show why.
+            let ctx = cc.egui_ctx.clone();
+            tokio::spawn(async move {
+                if let Err(e) = serving.serve().await {
+                    tracing::error!("Server error: {e}");
+                    *serve_error_task
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
+                    ctx.request_repaint();
+                }
+            });
+
             Ok(Box::new(app))
         }),
     );
 
     #[cfg(unix)]
     rt.block_on(state.stop_ipc());
-    result
+    result.map_err(|e| anyhow::anyhow!("{e}"))?;
+    if let Some(e) = serve_error
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    {
+        return Err(e);
+    }
+    Ok(std::process::ExitCode::SUCCESS)
+}
+
+/// The server's window: the usual server GUI, or once serving has failed, the
+/// error and a button to quit.
+#[cfg(feature = "gui")]
+struct ServerApp {
+    state: State,
+    error: std::sync::Arc<std::sync::Mutex<Option<anyhow::Error>>>,
+}
+
+#[cfg(feature = "gui")]
+impl eframe::App for ServerApp {
+    fn ui(&mut self, ui: &mut eframe::egui::Ui, frame: &mut eframe::Frame) {
+        let message = self
+            .error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(ToString::to_string);
+        let Some(message) = message else {
+            self.state.ui(ui, frame);
+            return;
+        };
+        eframe::egui::CentralPanel::default().show(ui, |ui| {
+            ui.heading("Server stopped");
+            ui.colored_label(ui.visuals().error_fg_color, message);
+            ui.add_space(8.0);
+            if ui.button("Quit").clicked() {
+                ui.ctx()
+                    .send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+            }
+        });
+    }
 }
 
 #[test]
