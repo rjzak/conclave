@@ -1995,6 +1995,9 @@ pub struct ConclaveGUI {
     /// the login form's "Share local time" checkbox.
     default_share_timezone: bool,
 
+    /// Additionally show the chat time as Swatch Beats
+    show_swatch_time: Arc<AtomicBool>,
+
     /// A settings operation (saving the avatar) is in flight
     settings_pending: Arc<AtomicBool>,
 
@@ -2029,6 +2032,7 @@ impl ConclaveGUI {
         crate::url_handler::attach(&cc.egui_ctx);
         let default_display_name = client.default_display_name();
         let default_share_timezone = client.default_share_timezone();
+        let show_swatch_time = client.show_swatch_time();
         let avatar = client.avatar();
         Self {
             client: Arc::new(client),
@@ -2049,6 +2053,7 @@ impl ConclaveGUI {
             active_connections: Arc::new(RwLock::new(Vec::new())),
             default_display_name,
             default_share_timezone,
+            show_swatch_time: Arc::new(AtomicBool::new(show_swatch_time)),
             settings_pending: Arc::new(AtomicBool::new(false)),
             settings_error: Arc::new(RwLock::new(None)),
             settings_avatar: Arc::new(RwLock::new(avatar)),
@@ -2421,6 +2426,7 @@ impl ConclaveGUI {
             let pending_arc = self.settings_pending.clone();
             let avatar_arc = self.settings_avatar.clone();
             let client_arc = self.client.clone();
+            let swatch_arc = self.show_swatch_time.clone();
 
             ui.ctx().show_viewport_deferred(
                 egui::ViewportId::from_hash_of("settings_window"),
@@ -2451,6 +2457,8 @@ impl ConclaveGUI {
                         .data(|d| d.get_temp::<Vec<(String, String)>>(urls_id))
                         .unwrap_or_else(|| map_to_pairs(&client_arc.urls()));
                     let mut save_profile_request = false;
+                    let mut show_swatch = swatch_arc.load(Ordering::Relaxed);
+                    let mut swatch_changed = false;
 
                     egui::CentralPanel::default().show(ctx, |ui| {
                         ui.heading("Avatar");
@@ -2541,6 +2549,17 @@ impl ConclaveGUI {
                             save_profile_request = true;
                         }
 
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.heading("Display");
+                        swatch_changed = ui
+                            .checkbox(&mut show_swatch, "Show Swatch Internet Time")
+                            .on_hover_text(
+                                "Show each message's time as Swatch Internet Time (.beats) \
+                                 beside the local time in chatrooms and direct messages.",
+                            )
+                            .changed();
+
                         if let Ok(err) = error_arc.read()
                             && let Some(msg) = err.as_ref()
                         {
@@ -2606,6 +2625,20 @@ impl ConclaveGUI {
                         let urls = pairs_to_map(&url_pairs);
                         tokio::spawn(async move {
                             let result = client.set_profile(profile, urls).await;
+                            if let Ok(mut err) = err_arc.write() {
+                                *err = result.err().map(|e| e.to_string());
+                            }
+                        });
+                    }
+
+                    if swatch_changed {
+                        // Takes effect at once in every open window; the
+                        // config file is saved in the background.
+                        swatch_arc.store(show_swatch, Ordering::Relaxed);
+                        let client = client_arc.clone();
+                        let err_arc = error_arc.clone();
+                        tokio::spawn(async move {
+                            let result = client.set_show_swatch_time(show_swatch).await;
                             if let Ok(mut err) = err_arc.write() {
                                 *err = result.err().map(|e| e.to_string());
                             }
@@ -4357,6 +4390,7 @@ impl ConclaveGUI {
             };
             let windows = self.windows.chats.clone();
             let active_server = self.active_server.clone();
+            let show_swatch_time = self.show_swatch_time.clone();
 
             ui.ctx().show_viewport_deferred(
                 egui::ViewportId::from_hash_of(format!("chat:{key}:{room}")),
@@ -4366,6 +4400,7 @@ impl ConclaveGUI {
                     .with_resizable(true),
                 move |ctx, _class| {
                     note_active_server(&active_server, ctx, &key_owned);
+                    let show_beats = show_swatch_time.load(Ordering::Relaxed);
                     // Join the room when the window opens and leave when it
                     // closes (the close-drain spawns chat_leave). The joined flag
                     // is reset on close so reopening rejoins.
@@ -4542,6 +4577,23 @@ impl ConclaveGUI {
                                         ChatLine::System(text) => {
                                             ui.label(egui::RichText::new(text).weak().italics());
                                         }
+                                        ChatLine::Notice { time, text } => {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(
+                                                        time.strftime("%H:%M:%S").to_string(),
+                                                    )
+                                                    .weak()
+                                                    .monospace(),
+                                                );
+                                                if show_beats {
+                                                    beat_label(ui, time.timestamp());
+                                                }
+                                                ui.label(
+                                                    egui::RichText::new(text).weak().italics(),
+                                                );
+                                            });
+                                        }
                                         ChatLine::Message {
                                             time,
                                             id,
@@ -4575,7 +4627,9 @@ impl ConclaveGUI {
                                                         .weak()
                                                         .monospace(),
                                                     );
-                                                    beat_label(ui, time.timestamp());
+                                                    if show_beats {
+                                                        beat_label(ui, time.timestamp());
+                                                    }
                                                     ui.label(
                                                         egui::RichText::new(format!(
                                                             "{display_name}:"
@@ -4689,6 +4743,7 @@ impl ConclaveGUI {
             let title = format!("DM {peer_name} — {server_name}");
             let windows = self.windows.dms.clone();
             let active_server = self.active_server.clone();
+            let show_swatch_time = self.show_swatch_time.clone();
 
             // The window is identified by server name plus both display names,
             // as requested.
@@ -4700,6 +4755,7 @@ impl ConclaveGUI {
                     .with_resizable(true),
                 move |ctx, _class| {
                     note_active_server(&active_server, ctx, &key_owned);
+                    let show_beats = show_swatch_time.load(Ordering::Relaxed);
                     windows.handle_close(ctx, &(key_owned.clone(), peer));
 
                     let thread = conn.dm_thread(peer);
@@ -4789,7 +4845,9 @@ impl ConclaveGUI {
                                                 .weak()
                                                 .monospace(),
                                             );
-                                            beat_label(ui, msg.time.timestamp());
+                                            if show_beats {
+                                                beat_label(ui, msg.time.timestamp());
+                                            }
                                             let who = if msg.from_me {
                                                 "You"
                                             } else {
@@ -4905,6 +4963,7 @@ impl ConclaveGUI {
             let title = format!("Group: {} — {server_name}", conversation.title());
             let windows = self.windows.groups.clone();
             let active_server = self.active_server.clone();
+            let show_swatch_time = self.show_swatch_time.clone();
 
             ui.ctx().show_viewport_deferred(
                 egui::ViewportId::from_hash_of(format!("group:{key}:{group}")),
@@ -4914,6 +4973,7 @@ impl ConclaveGUI {
                     .with_resizable(true),
                 move |ctx, _class| {
                     note_active_server(&active_server, ctx, &key_owned);
+                    let show_beats = show_swatch_time.load(Ordering::Relaxed);
                     windows.handle_close(ctx, &(key_owned.clone(), group));
 
                     let Some(conversation) = conn.group(group) else {
@@ -5074,7 +5134,9 @@ impl ConclaveGUI {
                                                 .weak()
                                                 .monospace(),
                                             );
-                                            beat_label(ui, line.time.timestamp());
+                                            if show_beats {
+                                                beat_label(ui, line.time.timestamp());
+                                            }
                                             let mine = line.author.is_some() && line.author == me;
                                             let who = if mine {
                                                 "You".to_string()

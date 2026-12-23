@@ -595,6 +595,25 @@ impl Client {
             .is_ok_and(|c| c.default_share_timezone)
     }
 
+    /// Read whether the user wants to additionally see time as Swatch Beats
+    #[must_use]
+    pub fn show_swatch_time(&self) -> bool {
+        self.config.try_read().is_ok_and(|c| c.show_swatch_time)
+    }
+
+    /// Set the flag for showing the Swatch Beats time
+    ///
+    /// # Errors
+    ///
+    /// I/O errors may occur when writing to the config file.
+    pub async fn set_show_swatch_time(&self, show_swatch_time: bool) -> Result<()> {
+        {
+            let mut config = self.config.write().await;
+            config.show_swatch_time = show_swatch_time;
+        }
+        self.config.read().await.save(&self.config_file)
+    }
+
     /// Read the user's saved server bookmarks without blocking.
     #[must_use]
     pub fn bookmarks(&self) -> Vec<BookmarkEntry> {

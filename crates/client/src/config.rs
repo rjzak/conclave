@@ -37,6 +37,10 @@ pub struct ClientConfig {
     /// Whether to share the local timezone with the server
     pub default_share_timezone: bool,
 
+    /// Additionally show the chat time as Swatch Beats
+    #[serde(default)]
+    pub show_swatch_time: bool,
+
     /// User's profile
     #[serde(default)]
     pub profile: String,
@@ -71,6 +75,7 @@ impl Default for ClientConfig {
         Self {
             default_display_name: "Unnamed User".to_string(),
             default_share_timezone: true,
+            show_swatch_time: Default::default(),
             profile: String::new(),
             urls: BTreeMap::new(),
             trackers: Vec::new(),

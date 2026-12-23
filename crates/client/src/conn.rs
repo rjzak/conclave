@@ -78,6 +78,15 @@ pub enum ChatLine {
     /// A system notice, e.g. a user coming or going.
     System(String),
 
+    /// A timestamped system notice, e.g. the room's topic changing. The GUI
+    /// shows the time (and Swatch Internet Time, if enabled) beside the text.
+    Notice {
+        /// Local time the notice was received.
+        time: ZonedDateTime,
+        /// Notice text.
+        text: String,
+    },
+
     /// A message posted by a user.
     Message {
         /// Local time the message was received.
@@ -103,7 +112,7 @@ impl ChatLine {
     #[must_use]
     pub fn reaction_tallies(&self, me: Option<u16>) -> Vec<ReactionTally> {
         match self {
-            Self::System(_) => Vec::new(),
+            Self::System(_) | Self::Notice { .. } => Vec::new(),
             Self::Message { reactions, .. } => tally_reactions(
                 reactions
                     .iter()
@@ -1335,26 +1344,23 @@ impl ConclaveConnection {
                 display_name,
                 topic,
             } => {
-                // Stamp the local time and Swatch Internet Time so the log
-                // shows when the topic changed.
-                let now = ZonedDateTime::now();
-                let time = format!(
-                    "{} {}",
-                    now.strftime("%H:%M:%S"),
-                    conclave_beat::Beat::from(&now)
-                );
+                // Stamp the local time so the log shows when the topic
+                // changed; the GUI decides how to display it.
                 let entry = rooms.entry(room).or_default();
-                let line = if topic.trim().is_empty() {
+                let text = if topic.trim().is_empty() {
                     entry.topic = None;
-                    format!("{time} {display_name} cleared the topic")
+                    format!("{display_name} cleared the topic")
                 } else {
                     entry.topic = Some(ChatTopic {
                         text: topic.clone(),
                         set_by: display_name.clone(),
                     });
-                    format!("{time} {display_name} set the topic to: {topic}")
+                    format!("{display_name} set the topic to: {topic}")
                 };
-                entry.lines.push(ChatLine::System(line));
+                entry.lines.push(ChatLine::Notice {
+                    time: ZonedDateTime::now(),
+                    text,
+                });
             }
         }
     }
