@@ -75,11 +75,11 @@ fn valid_host(host: &str) -> bool {
         })
 }
 
-impl TryFrom<&str> for ServerUrl {
-    type Error = anyhow::Error;
+impl core::str::FromStr for ServerUrl {
+    type Err = anyhow::Error;
 
     #[inline]
-    fn try_from(url: &str) -> Result<Self, Self::Error> {
+    fn from_str(url: &str) -> Result<Self, Self::Err> {
         parse_server_url(url)
     }
 }
