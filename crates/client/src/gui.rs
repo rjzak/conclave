@@ -2201,11 +2201,7 @@ impl ConclaveGUI {
         // the per-server windows so a menu item opens the correct window. If a
         // server has more than one connection, its display name disambiguates.
         let menu_servers: Vec<MenuServer> = {
-            let conns = self
-                .active_connections
-                .read()
-                .map(|c| c.clone())
-                .unwrap_or_default();
+            let conns = self.active_connections.read().map_or_default(|c| c.clone());
             let mut counts: HashMap<String, usize> = HashMap::new();
             for conn in &conns {
                 *counts
@@ -3342,13 +3338,11 @@ impl ConclaveGUI {
                         f_user = bookmark
                             .auth
                             .as_ref()
-                            .map(|a| a.username.clone())
-                            .unwrap_or_default();
+                            .map_or_default(|a| a.username.clone());
                         f_pass = bookmark
                             .auth
                             .as_ref()
-                            .map(|a| a.password.clone())
-                            .unwrap_or_default();
+                            .map_or_default(|a| a.password.clone());
                         f_share = bookmark.share_time;
                         f_avatar.clone_from(&bookmark.avatar);
                         f_profile.clone_from(&bookmark.profile);
@@ -3853,11 +3847,8 @@ impl ConclaveGUI {
         // Clone the handles out from under the std RwLock first so the guard is
         // released before building the snapshot. server_info()/connected_users()
         // are synchronous reads, so no async runtime is touched on this thread.
-        let conns: Vec<ConclaveConnection> = self
-            .active_connections
-            .read()
-            .map(|c| c.clone())
-            .unwrap_or_default();
+        let conns: Vec<ConclaveConnection> =
+            self.active_connections.read().map_or_default(|c| c.clone());
 
         // Server public keys shared by more than one connection, so those
         // windows can be disambiguated by the user's display name.
@@ -4374,8 +4365,7 @@ impl ConclaveGUI {
                 .find(|r| r.id == room);
             let restricted_to = room_info
                 .as_ref()
-                .map(|r| r.restricted_to.clone())
-                .unwrap_or_default();
+                .map_or_default(|r| r.restricted_to.clone());
             let room_name = room_info.map_or_else(
                 || format!("Room {room}"),
                 |r| restricted_name(&r.name, &r.restricted_to),
@@ -4484,11 +4474,8 @@ impl ConclaveGUI {
                             ui.horizontal_wrapped(|ui| {
                                 if ui.button("✏").on_hover_text("Edit topic").clicked() {
                                     // Seed the editor with the current topic text.
-                                    topic_input = state
-                                        .topic
-                                        .as_ref()
-                                        .map(|t| t.text.clone())
-                                        .unwrap_or_default();
+                                    topic_input =
+                                        state.topic.as_ref().map_or_default(|t| t.text.clone());
                                     editing_topic = true;
                                 }
                                 match &state.topic {

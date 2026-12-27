@@ -1199,8 +1199,7 @@ impl ConclaveConnection {
     pub fn display_name(&self) -> String {
         self.display_name
             .try_read()
-            .map(|name| name.clone())
-            .unwrap_or_default()
+            .map_or_default(|name| name.clone())
     }
 
     /// Get a copy of the connected users. Synchronous: callable directly from the

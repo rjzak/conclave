@@ -195,8 +195,7 @@ pub fn list_dir(dir: &Path) -> Result<Vec<FileEntry>> {
 pub fn delete(target: &Path) -> Result<()> {
     let name = target
         .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|name| name.to_string_lossy().into_owned());
     ensure!(
         !name.starts_with(RESERVED_PREFIX),
         "Cannot delete a reserved file"

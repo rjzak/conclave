@@ -582,8 +582,7 @@ impl Client {
     pub fn default_display_name(&self) -> String {
         self.config
             .try_read()
-            .map(|c| c.default_display_name.clone())
-            .unwrap_or_default()
+            .map_or_default(|c| c.default_display_name.clone())
     }
 
     /// Read whether the user wants to share their local timezone by default when
@@ -619,8 +618,7 @@ impl Client {
     pub fn bookmarks(&self) -> Vec<BookmarkEntry> {
         self.config
             .try_read()
-            .map(|c| c.bookmarks.clone())
-            .unwrap_or_default()
+            .map_or_default(|c| c.bookmarks.clone())
     }
 
     /// Read the user's stored avatar (a 512×512 PNG) without blocking.
@@ -643,19 +641,13 @@ impl Client {
     /// Read the user's default profile text without blocking.
     #[must_use]
     pub fn profile(&self) -> String {
-        self.config
-            .try_read()
-            .map(|c| c.profile.clone())
-            .unwrap_or_default()
+        self.config.try_read().map_or_default(|c| c.profile.clone())
     }
 
     /// Read the user's default shared links (description → URL) without blocking.
     #[must_use]
     pub fn urls(&self) -> BTreeMap<String, String> {
-        self.config
-            .try_read()
-            .map(|c| c.urls.clone())
-            .unwrap_or_default()
+        self.config.try_read().map_or_default(|c| c.urls.clone())
     }
 
     /// Set the user's default profile text and shared links, then write the

@@ -1082,8 +1082,7 @@ async fn reactions_tally_emoji_and_name_who_left_them() {
     let reactions = |conn: &conclave_client::conn::ConclaveConnection| {
         conn.forum_posts(thread)
             .and_then(|posts| posts.into_iter().find(|p| p.id == post))
-            .map(|p| p.reactions)
-            .unwrap_or_default()
+            .map_or_default(|p| p.reactions)
     };
 
     grace.react_forum_post(post, "👍", true).await.unwrap();
@@ -1212,14 +1211,12 @@ async fn reactions_tally_emoji_and_name_who_left_them() {
     // other, which is what made an earlier version of this test flaky.
     let tallies = |conn: &conclave_client::conn::ConclaveConnection| {
         let me = conn.my_connection_id();
-        conn.chat_room(0)
-            .map(|room| {
-                room.lines
-                    .iter()
-                    .flat_map(|line| line.reaction_tallies(me))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
+        conn.chat_room(0).map_or_default(|room| {
+            room.lines
+                .iter()
+                .flat_map(|line| line.reaction_tallies(me))
+                .collect::<Vec<_>>()
+        })
     };
     let on_adas_screen = eventually("the reaction reaching Ada", || {
         tallies(&ada).into_iter().next()
@@ -2083,8 +2080,7 @@ fn group_transfers(
     use conclave_client::conn::DmBody;
 
     conn.group(group)
-        .map(|g| g.lines)
-        .unwrap_or_default()
+        .map_or_default(|g| g.lines)
         .into_iter()
         .filter_map(|line| match line.body {
             DmBody::File(key) => conn.file_transfer(key),
@@ -2101,8 +2097,7 @@ fn group_texts(
     use conclave_client::conn::DmBody;
 
     conn.group(group)
-        .map(|g| g.lines)
-        .unwrap_or_default()
+        .map_or_default(|g| g.lines)
         .into_iter()
         .filter_map(|line| match line.body {
             DmBody::Text(text) => Some((line.author_name, text)),
@@ -2189,8 +2184,7 @@ async fn group_direct_messages_reach_only_the_group() {
     let (alice_id, bob_id, carol_id) = (id_of("alice"), id_of("bob"), id_of("carol"));
     let member_ids = |conn: &conclave_client::conn::ConclaveConnection, group| {
         conn.group(group)
-            .map(|g| g.members.iter().map(|m| m.id).collect::<Vec<_>>())
-            .unwrap_or_default()
+            .map_or_default(|g| g.members.iter().map(|m| m.id).collect::<Vec<_>>())
     };
 
     // ── Alice starts a group with Bob ─────────────────────────────────────
