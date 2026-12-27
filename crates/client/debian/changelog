@@ -1,8 +1,13 @@
-conclave-client (0.0.3-1) unreleased; urgency=low
+conclave-client (0.0.3-1) unstable; urgency=low
 
-  * Nothing yet
+  * Chatrooms can have voice, can be enabled/disabled by admins.
+  * Clients & servers use ML-DSA-87 as identity keys.
+  * Admin panel can toggle a server's listing on a tracker.
+  * Optional Swatch internet time for time display.
+  * Breaking protocol changes.
+  * Dependency updates.
 
- -- Richard Zak <richard.j.zak@gmail.com>  Sun, 06 Dec 2026 21:51:50 -0400
+ -- Richard Zak <richard.j.zak@gmail.com>  Sun, 27 Dec 2026 17:58:00 -0400
 
 conclave-client (0.0.2-1) unstable; urgency=low
 
