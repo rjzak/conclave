@@ -49,7 +49,7 @@ sha2 = { version = "0.11.3", default-features = false }
 socket2 = { version = "0.6.7", default-features = false }
 sysinfo = { version = "0.40.5", default-features = false }
 tempfile = { version = "3.27.0", default-features = false }
-tokio = { version = "1.55.0", default-features = false }
+tokio = { version = "1.55.1", default-features = false }
 toml = { version = "1.2.3", default-features = false }
 tracing = { version = "0.1.45", default-features = false }
 tracing-journald = { version = "0.3.2", default-features = false }
@@ -68,7 +68,7 @@ license = "Apache-2.0"
 publish = false
 repository = "https://github.com/rjzak/conclave"
 rust-version = "1.101.0"
-version = "0.0.3"
+version = "0.0.4"
 
 [profile.release]
 codegen-units = 1
