@@ -45,7 +45,7 @@ jobs:
           rustup update
           rustup target add ${{ matrix.platform.target }}-unknown-linux-musl
       - name: Install cargo audit & auditable
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-audit,cargo-auditable,cargo-deb
       - name: Build w/ GUI
@@ -131,7 +131,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install cargo audit & auditable
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-audit,cargo-auditable
       - name: Build w/ GUI
@@ -317,7 +317,7 @@ jobs:
       - name: Update Rust
         run: rustup update
       - name: Install cargo audit & auditable
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-audit,cargo-auditable
       - name: Build w/ GUI
